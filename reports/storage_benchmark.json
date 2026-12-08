@@ -1,0 +1,25 @@
+{
+  "benchmark": "distributed-kv-store-local-wal-v2",
+  "ops": 500,
+  "unique_keys": 100,
+  "value_bytes": 128,
+  "sync_mode": "fsync_per_write",
+  "wal_format": "BinaryV2_CRC32",
+  "put_wall_seconds": 1.401999,
+  "put_ops_per_sec": 356.63,
+  "put_p50_us": 2980.12,
+  "put_p95_us": 4081.38,
+  "put_p99_us": 8707.17,
+  "compaction": {
+    "live_entries": 100,
+    "bytes_before": 75508,
+    "bytes_after": 15108,
+    "space_reduction_ratio": 5.00,
+    "wall_ms": 7.480
+  },
+  "cold_replay": {
+    "recovered_entries": 100,
+    "wall_ms": 0.582
+  },
+  "scope": "local single-writer durable fsync-per-write storage engine; not network or replicated throughput"
+}

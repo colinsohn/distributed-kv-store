@@ -27,5 +27,7 @@ jobs:
       - name: Run unit and process-crash recovery tests
         run: cargo test --verbose
 
-      - name: Run CLI recovery demo
-        run: cargo run -- demo
+      - name: Run CLI recovery demo and benchmark smoke check
+        run: |
+          cargo run -- demo
+          cargo run -- bench --ops 50

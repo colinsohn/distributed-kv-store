@@ -1,8 +1,8 @@
-# Distributed KV Store — initial local storage milestone
+# Distributed KV Store — Phase 2 single-node storage engine
 
-A dependency-free Rust library and CLI implementing a single-writer persistent key-value store backed by an append-and-sync Write-Ahead Log (WAL) and an in-memory `BTreeMap`.
+A dependency-free Rust library and CLI implementing a single-writer persistent key-value storage engine backed by an exclusive OS lockfile, a CRC32-checksummed binary Write-Ahead Log (`DKV2`), parent-directory `fsync`s, atomic snapshot compaction, and an in-memory `BTreeMap`.
 
-> **Current Scope**: Despite the long-term repository name, this initial milestone is **not distributed**. It provides local single-writer persistence and crash-tail recovery, verified with unit and child-process crash tests under `rustc 1.100.0`. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for recovery invariants and [`ROADMAP.md`](ROADMAP.md) for the multi-month progression toward framed networking, snapshots, and consensus.
+> **Current Scope**: Despite the long-term repository name, this repository is **not yet distributed**. It provides local single-writer persistence, cross-process lock exclusion, CRC32 corruption detection, torn-tail recovery, and atomic snapshot compaction, verified under `rustc 1.100.0`. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for invariants and [`ROADMAP.md`](ROADMAP.md) for the progression toward framed TCP networking and Raft consensus.
 
 ## Run & Verify
 
@@ -11,6 +11,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --verbose
 cargo run -- demo
+cargo run --release -- bench --ops 500 --report reports/storage_benchmark.json
 ```
 
 Interactive CLI commands against a local WAL file:
@@ -19,18 +20,26 @@ Interactive CLI commands against a local WAL file:
 cargo run -- put /tmp/example.wal course:cs118 networks
 cargo run -- get /tmp/example.wal course:cs118
 cargo run -- delete /tmp/example.wal course:cs118
+cargo run -- compact /tmp/example.wal
 ```
 
-## Recovery Guarantees & Known Limitations
+## Durability & Recovery Guarantees
 
-- **Record format**: Newline-delimited (`\n`), tab-separated hex records (`P\t<hex(key)>\t<hex(value)>\n` and `D\t<hex(key)>\n`) with keys and values bounded to `1 MiB` (`MAX_FIELD`).
-- **Sync-before-apply**: Every `put` and `delete` writes to the WAL and calls `File::sync_data()` before mutating the in-memory `BTreeMap`.
-- **Torn-tail truncation vs. fail-closed replay**: `Store::open` replays all complete `\n`-terminated lines, rejects any malformed complete line without modifying the file, and truncates any incomplete trailing line (from an interrupted write or crash) to the last valid `\n` offset before new appends.
-- **Writer poisoning**: Any I/O error during `write_all` or `sync_data` poisons the `Store` handle until reopened via `Store::open`.
-- **Current limitations**: Single writer only (no OS file locking yet), no per-record checksums, no log compaction/snapshots (entire WAL is replayed into memory on startup), and no network protocol or replication yet.
+- **Dedicated exclusive lockfile**: `Store::open` acquires a non-blocking exclusive OS lock (`File::try_lock()`) on `<wal>.lock`, rejecting concurrent writers with `ErrorKind::WouldBlock` and retaining mutual exclusion across `rename`-based compaction.
+- **CRC32 binary framing (`DKV2`)**: Records are encoded as `[op: u8][key_len: u32 LE][val_len: u32 LE][key][val][crc32: u32 LE]` (IEEE 802.3 CRC32) with `MAX_FIELD = 1 MiB`. Legacy v1 hex WALs remain readable and upgrade transparently on `Store::compact()`.
+- **Sync-before-apply & directory `fsync`**: Every `put` and `delete` writes and calls `File::sync_data()` before mutating the in-memory `BTreeMap`. Initial WAL creation and atomic compaction renames call `sync_all()` on the parent directory (`#[cfg(unix)]`).
+- **Torn-tail truncation vs. fail-closed corruption detection**: Incomplete final frames are truncated to the last valid frame offset; any complete frame failing CRC32 or structural validation aborts with `ErrorKind::InvalidData` without modifying the WAL.
+- **Atomic snapshot compaction**: `Store::compact()` writes live entries to `<wal>.compact.tmp`, calls `sync_all()`, atomically replaces `<wal>` via `fs::rename()`, and syncs the parent directory.
 
-## Next Milestones
+## Reproducible Local Storage Benchmark ([`reports/storage_benchmark.json`](reports/storage_benchmark.json))
 
-1. Exclusive file locking (`flock`), directory `fsync`, CRC32 checksummed binary records, and atomic snapshot compaction.
-2. Framed TCP protocol with Tokio concurrency, resource limits, and reproducible latency/throughput benchmarks.
-3. Replication, leader election, and consensus after formalizing safety invariants and fault-injection tests.
+Measured on Apple Silicon (`darwin/arm64`, `rustc 1.100.0 --release`, `500` durable `fsync_per_write` puts across `100` unique keys with `128`-byte values; local single-writer storage only, not network or replicated capacity):
+
+- **Durable put throughput**: `356.63 ops/sec` (`p50 = 2.98 ms`, `p95 = 4.08 ms`, `p99 = 8.71 ms`)
+- **Atomic snapshot compaction**: `75,508 B -> 15,108 B` (`5.00x` space reduction for `100` live entries in `7.480 ms`)
+- **Cold-start CRC32 replay**: `100` entries recovered in `0.582 ms`
+
+## Known Limitations & Next Milestones
+
+- No TCP network protocol, multi-node replication, or consensus yet.
+- Next: framed TCP protocol with request bounds and concurrency, followed by Raft leader election, log replication, and deterministic fault-injection testing.

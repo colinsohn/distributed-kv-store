@@ -1,3 +1,4 @@
+use distributed_kv_store::{Store, WAL_V2_MAGIC};
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -38,12 +39,12 @@ fn bin() -> &'static str {
 }
 
 #[test]
-fn child_process_crash_tail_truncation_and_recovery() {
+fn child_process_crash_tail_truncation_and_recovery_binary_v2() {
     let temp = TempDir::new();
     let wal = temp.wal();
     let wal_str = wal.to_str().unwrap();
 
-    // 1. Child process writes committed records and exits cleanly.
+    // 1. Child processes write committed CRC32 binary v2 records and exit cleanly.
     let status = Command::new(bin())
         .args(["put", wal_str, "alpha", "one"])
         .status()
@@ -56,10 +57,13 @@ fn child_process_crash_tail_truncation_and_recovery() {
         .unwrap();
     assert!(status.success());
 
-    // 2. Simulate an ungraceful process death mid-append (unterminated final line).
+    assert!(fs::read(&wal).unwrap().starts_with(WAL_V2_MAGIC));
+
+    // 2. Simulate an ungraceful process death mid-append (truncated binary frame).
     {
         let mut file = OpenOptions::new().append(true).open(&wal).unwrap();
-        file.write_all(b"P\t67616d6d61\t7468726565").unwrap();
+        file.write_all(&[1u8, 5, 0, 0, 0, 5, 0, 0, 0, b'g', b'a', b'm'])
+            .unwrap();
         file.sync_data().unwrap();
     }
 
@@ -93,7 +97,33 @@ fn child_process_crash_tail_truncation_and_recovery() {
 }
 
 #[test]
-fn child_process_fails_closed_on_malformed_complete_record() {
+fn child_process_fails_closed_on_binary_v2_crc32_corruption() {
+    let temp = TempDir::new();
+    let wal = temp.wal();
+    let wal_str = wal.to_str().unwrap();
+
+    assert!(Command::new(bin())
+        .args(["put", wal_str, "alpha", "secret-payload"])
+        .status()
+        .unwrap()
+        .success());
+
+    let mut raw = fs::read(&wal).unwrap();
+    let idx = raw.len() - 6;
+    raw[idx] ^= 0x80;
+    fs::write(&wal, &raw).unwrap();
+
+    let out = Command::new(bin())
+        .args(["get", wal_str, "alpha"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    // Fail-closed invariant: corrupted complete binary records are never silently truncated.
+    assert_eq!(fs::read(&wal).unwrap(), raw);
+}
+
+#[test]
+fn child_process_fails_closed_on_legacy_malformed_complete_record() {
     let temp = TempDir::new();
     let wal = temp.wal();
     let wal_str = wal.to_str().unwrap();
@@ -106,6 +136,48 @@ fn child_process_fails_closed_on_malformed_complete_record() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    // Fail-closed invariant: malformed complete lines must never be silently truncated.
     assert_eq!(fs::read(&wal).unwrap(), original_bytes);
+}
+
+#[test]
+fn child_process_rejected_while_parent_holds_exclusive_lock() {
+    let temp = TempDir::new();
+    let wal = temp.wal();
+    let wal_str = wal.to_str().unwrap();
+
+    let mut parent = Store::open(&wal).unwrap();
+    parent.put(b"owner", b"parent").unwrap();
+
+    // Child process must fail immediately while parent holds the exclusive lockfile.
+    let blocked = Command::new(bin())
+        .args(["put", wal_str, "intruder", "blocked"])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("lock"),
+        "expected lock contention error, got: {stderr}"
+    );
+
+    drop(parent);
+
+    // Once parent drops the Store, child process acquires lock and compacts cleanly.
+    assert!(Command::new(bin())
+        .args(["put", wal_str, "next", "allowed"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(bin())
+        .args(["compact", wal_str])
+        .status()
+        .unwrap()
+        .success());
+
+    let out = Command::new(bin())
+        .args(["get", wal_str, "next"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"allowed\n");
 }
