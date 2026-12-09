@@ -1,14 +1,15 @@
 # Architecture & Recovery Invariants (`distributed-kv-store`)
 
-## 1. Current Scope (Phase 2 Single-Node Storage Engine Milestone)
+## 1. Current Scope (Phase 2 Single-Node Storage & Framed TCP Server Complete)
 
-This repository implements a **single-writer, local durable key-value storage engine** in dependency-free Rust (`std` only) with:
+This repository implements a **single-node durable key-value storage engine and bounded-concurrency framed TCP server** in dependency-free Rust (`std` only) with:
 - Exclusive non-blocking OS advisory file locking (`File::try_lock()` on a dedicated `<wal>.lock` sidecar),
 - CRC32-checksummed binary length-prefixed Write-Ahead Log (`DKV2` format) with backward-compatible legacy hex v1 replay,
 - Parent-directory `fsync` durability (`sync_all` on parent directory on initial WAL creation and post-compaction atomic rename),
-- Atomic snapshot compaction (`Store::compact`) and an in-memory `BTreeMap<Vec<u8>, Vec<u8>>` index.
+- Atomic snapshot compaction (`Store::compact`) and an in-memory `BTreeMap<Vec<u8>, Vec<u8>>` index,
+- Framed binary TCP protocol (`DKVP` v1, `src/protocol.rs`) and bounded-concurrency `KvServer` / `KvClient` (`src/server.rs`) with `RwLock<Store>` concurrent reads, strict `max_connections` admission control, pre-allocation frame size caps, per-connection read/write timeouts, and deterministic graceful shutdown.
 
-> **Truthful Status**: Despite the long-term repository name, this repository is **not yet distributed**. It does not yet implement a TCP network protocol, Raft leader election, or multi-node log replication.
+> **Truthful Status**: Despite the long-term repository name, this repository is **not yet distributed**. It is a verified single-node networked KV server; multi-node replication and Raft consensus are scheduled in Phase 3.
 
 ## 2. Binary WAL v2 Format & Storage Invariants
 
@@ -34,8 +35,26 @@ This repository implements a **single-writer, local durable key-value storage en
 5. **Atomic Snapshot Compaction (`Store::compact`)**:
    - Streams only currently live `BTreeMap` entries into `<wal>.compact.tmp` in `DKV2` format, calls `sync_all()`, atomically replaces `<wal>` via `fs::rename()`, calls `sync_all()` on the parent directory, and reopens the active WAL handle at EOF while retaining `<wal>.lock`.
 
-## 3. Known Limitations
+## 3. Framed TCP Protocol (`DKVP` v1) & Concurrency Bounds (`src/protocol.rs`, `src/server.rs`)
 
-- **Single-Node Local Storage Only**: No framed TCP server, multi-node replication, or consensus protocol yet (scheduled next in `ROADMAP.md`).
+1. **Wire Frame Layout (12-Byte Fixed Header)**:
+   ```text
+   [magic: 4 bytes "DKVP"][version: u8 = 1][op_or_status: u8][reserved: u16 LE = 0][body_len: u32 LE][body: body_len bytes]
+   ```
+   - Request opcodes: `1 = PING`, `2 = GET`, `3 = PUT`, `4 = DELETE`, `5 = COMPACT`, `6 = STATS`.
+   - Response status codes: `0 = OK`, `1 = NOT_FOUND`, `2 = ERR_BAD_REQUEST`, `3 = ERR_TOO_LARGE`, `4 = ERR_OVERLOADED`, `5 = ERR_INTERNAL`.
+2. **Pre-Allocation Frame Size Bounds**:
+   - Readers validate `magic`, `version`, and `body_len <= config.max_frame_bytes` strictly **before** allocating any body buffer. Oversized frames return `STATUS_ERR_TOO_LARGE` and close the connection immediately without risking OOM.
+3. **Bounded Concurrency & Slowloris Eviction**:
+   - `ServerConfig::max_connections` caps active worker threads. Excess connections are rejected directly in the accept loop with a `STATUS_ERR_OVERLOADED` response frame (no thread spawned) and tracked in `ServerStats::rejected_connections`.
+   - Explicit `read_timeout` and `write_timeout` evict stalled/slowloris clients and release their connection permits via RAII (`ConnectionGuard`).
+4. **Read/Write Concurrency & Graceful Shutdown**:
+   - `RwLock<Store>` allows concurrent TCP `GET` and `STATS` requests while serializing durable `PUT`, `DELETE`, and `COMPACT` operations safely through the single-writer WAL.
+   - `ServerHandle::shutdown()` signals shutdown, wakes the accept loop, calls `TcpStream::shutdown(Shutdown::Both)` on active sockets to unblock pending reads deterministically, joins the accept thread, and waits for all worker permits to drain so `<wal>.lock` is released cleanly.
+
+## 4. Known Limitations
+
+- **Single-Node Only**: No multi-node replication, leader election, or Raft consensus yet (scheduled in Phase 3).
+- **No TLS or Auth**: Defaults to loopback (`127.0.0.1`) for local/internal development; do not expose directly to untrusted networks without TLS and authentication.
 - **In-Memory Index & Full Replay**: Live keys/values reside in an in-memory `BTreeMap`; `Store::compact()` bounds WAL size to live state, not total RAM below dataset size.
-- **Advisory Locking**: `File::try_lock()` enforces mutual exclusion among cooperative processes using `Store::open`, not arbitrary raw file writers bypassing the lockfile.
+- **Per-Write `fsync`**: Each `PUT`/`DELETE` flushes individually (`sync_data`); group commit batching is a planned future optimization.

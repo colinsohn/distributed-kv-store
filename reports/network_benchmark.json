@@ -1,0 +1,31 @@
+{
+  "benchmark": "distributed-kv-store-loopback-tcp-dkvp-v1",
+  "protocol": "DKVP_v1_binary_framed_tcp",
+  "clients": 4,
+  "value_bytes": 128,
+  "sync_mode": "fsync_per_write",
+  "writes": {
+    "ops": 400,
+    "wall_seconds": 1.279401,
+    "ops_per_sec": 312.65,
+    "p50_us": 12768.50,
+    "p95_us": 18061.83,
+    "p99_us": 22645.50
+  },
+  "reads": {
+    "ops": 4000,
+    "wall_seconds": 0.098557,
+    "ops_per_sec": 40585.74,
+    "p50_us": 77.38,
+    "p95_us": 169.12,
+    "p99_us": 416.21
+  },
+  "server_stats": {
+    "live_entries": 400,
+    "wal_bytes": 60808,
+    "total_requests": 4400,
+    "rejected_connections": 0
+  },
+  "cold_replay_verified_entries": 400,
+  "scope": "single-node loopback TCP framed protocol over durable fsync-per-write WAL; not multi-node replicated throughput"
+}

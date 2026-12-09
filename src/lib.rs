@@ -1,6 +1,10 @@
-//! Single-writer, local durable key-value store with exclusive OS file locking,
-//! CRC32-checksummed binary WAL framing, directory fsyncs, and atomic snapshot compaction.
-//! No network protocol or Raft replication yet.
+//! Single-node durable key-value storage engine with exclusive OS file locking,
+//! CRC32-checksummed binary WAL framing, directory fsyncs, atomic snapshot compaction,
+//! and a bounded-concurrency framed binary TCP server (`DKVP` v1).
+//! No multi-node replication or Raft consensus yet.
+
+pub mod protocol;
+pub mod server;
 
 use std::{
     collections::BTreeMap,
