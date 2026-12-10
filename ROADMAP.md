@@ -13,6 +13,6 @@
 - [x] **Dec 8**: Dependency-free framed binary TCP protocol (`DKVP` v1, `src/protocol.rs`), bounded-concurrency `KvServer`/`KvClient` (`src/server.rs`, `max_connections`, `max_frame_bytes`, slowloris read-timeout eviction, `RwLock<Store>`, deterministic graceful shutdown), `serve` & `net-bench` CLI commands, and reproducible TCP benchmark (`reports/network_benchmark.json`: `40,585.74` TCP GET ops/sec `p50 = 77.38 µs`, `312.65` durable TCP PUT ops/sec across 4 clients).
 
 ## Phase 3 — Long-Term Sustained Flagship Development (Dec 2026 – Mar 2027)
-- [ ] **Month 1 (Dec–Jan)**: Networking, binary framing, deterministic crash/corruption fault-injection harness, and bounded-memory streaming replay.
+- [x] **Month 1 (Dec 9)**: Bounded-memory streaming WAL replay (`BufReader` + incremental `Crc32Hasher` + single-frame scratch buffer keeping replay memory `O(single_record)` instead of `O(wal_file_size)`, plus fail-closed magic-header guard) and deterministic crash/corruption fault-injection harness (`src/fault_injection.rs`, `tests/fault_injection.rs`, CLI `fault-audit`, `reports/fault_injection_report.json`).
 - [ ] **Month 2 (Jan–Feb)**: Replication protocol design, Raft leader election and log replication state machine, and formal consensus safety invariants.
 - [ ] **Month 3 (Feb–Mar)**: Snapshot streaming, deterministic network partition simulator, linearizability verification, YCSB-style benchmarks, and architecture trade-off report.

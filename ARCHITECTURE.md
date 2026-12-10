@@ -29,9 +29,11 @@ This repository implements a **single-node durable key-value storage engine and 
    - `Store::put` and `Store::delete` write the encoded frame to the WAL and call `File::sync_data()` **before** updating the in-memory `BTreeMap`.
    - Deleting an absent key is a no-op and appends no WAL record.
    - Any `write_all` or `sync_data` error immediately sets `poisoned = true`, rejecting subsequent writes or compactions until reopened via `Store::open`.
-4. **Crash Recovery: Torn-Tail Truncation vs. Fail-Closed Corruption Rejection**:
+4. **Bounded-Memory Streaming Replay & Crash Recovery (`src/lib.rs`)**:
+   - **Streaming Replay (`O(single_record)` Memory)**: `Store::open` streams `DKV2` and legacy v1 records through a 64 KiB `BufReader` with a single reusable frame scratch buffer and incremental `Crc32Hasher` rather than reading the entire WAL into RAM, recording telemetry in `Store::replay_stats()`.
+   - **Magic-Header Guard**: Non-empty files that match neither `WAL_V2_MAGIC` nor a valid legacy v1 `P\t`/`D\t` prefix fail closed immediately with `ErrorKind::InvalidData` without modifying the file (preventing corrupted magic headers from falling through into legacy truncation).
    - **Torn-Tail Repair**: If the final frame is incomplete (EOF mid-header, mid-payload, or mid-CRC) and all preceding frames validate cleanly, `Store::open` truncates the WAL to the exact byte offset of the last valid complete frame (`set_len`) and syncs (`sync_data`) before appending.
-   - **Fail-Closed Checksum & Structure Validation**: If any complete frame has a CRC32 mismatch, invalid opcode, empty key, non-zero delete value, or oversized field, `Store::open` aborts with `ErrorKind::InvalidData` **without** truncating or modifying the WAL file.
+   - **Fail-Closed Checksum & Structure Validation**: If any complete frame has a CRC32 mismatch, invalid opcode, empty key, non-zero delete value, or oversized field, `Store::open` aborts with `ErrorKind::InvalidData` **without** truncating or modifying the WAL file. Note: an upward bit-flip inside a frame's `key_len`/`val_len` header whose corrupted length exceeds remaining EOF bytes while staying `<= MAX_FIELD` is indistinguishable from a torn trailing write without a separate header CRC; the deterministic fault-injection suite (`src/fault_injection.rs`, `fault-audit`) verifies `0` silent corruptions across 100% of byte offsets.
 5. **Atomic Snapshot Compaction (`Store::compact`)**:
    - Streams only currently live `BTreeMap` entries into `<wal>.compact.tmp` in `DKV2` format, calls `sync_all()`, atomically replaces `<wal>` via `fs::rename()`, calls `sync_all()` on the parent directory, and reopens the active WAL handle at EOF while retaining `<wal>.lock`.
 
@@ -56,5 +58,5 @@ This repository implements a **single-node durable key-value storage engine and 
 
 - **Single-Node Only**: No multi-node replication, leader election, or Raft consensus yet (scheduled in Phase 3).
 - **No TLS or Auth**: Defaults to loopback (`127.0.0.1`) for local/internal development; do not expose directly to untrusted networks without TLS and authentication.
-- **In-Memory Index & Full Replay**: Live keys/values reside in an in-memory `BTreeMap`; `Store::compact()` bounds WAL size to live state, not total RAM below dataset size.
+- **In-Memory Index**: Live keys/values reside in an in-memory `BTreeMap`; WAL replay is now bounded to `O(single_record)` scratch memory regardless of historical WAL length, and `Store::compact()` bounds on-disk WAL size to live state, though live keys still fit in RAM.
 - **Per-Write `fsync`**: Each `PUT`/`DELETE` flushes individually (`sync_data`); group commit batching is a planned future optimization.

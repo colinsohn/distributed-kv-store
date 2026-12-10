@@ -1,0 +1,30 @@
+{
+  "audit": "distributed-kv-store-phase3-fault-injection-and-streaming-replay",
+  "seed": 20261209,
+  "elapsed_ms": 2943.498,
+  "exhaustive_bit_flip_matrix": {
+    "offsets_tested": 198,
+    "fail_closed_invalid_data": 175,
+    "header_len_torn_tail_valid_prefix": 23,
+    "silent_corruptions": 0,
+    "corrupted_file_byte_preserved_on_error": true
+  },
+  "exhaustive_truncation_matrix": {
+    "lengths_tested": 191,
+    "prefix_linearizable_passes": 191
+  },
+  "interrupted_compaction_recovery": {
+    "orphan_compact_tmp_ignored_and_recompacted": true
+  },
+  "randomized_oracle_and_streaming_replay": {
+    "ops": 400,
+    "compactions": 2,
+    "reopens": 3,
+    "large_wal_bytes_replayed": 622208,
+    "large_wal_records_replayed": 300,
+    "peak_frame_buffer_bytes": 2074,
+    "cold_streaming_replay_ms": 7.522,
+    "oracle_state_verified": true
+  },
+  "scope": "single-node local CRC32 WAL v2 fault injection & bounded-memory streaming replay; length-prefix upward flips past EOF are categorized honestly as torn-tail prefixes with zero silent data corruption"
+}

@@ -3,13 +3,14 @@
 //! and a bounded-concurrency framed binary TCP server (`DKVP` v1).
 //! No multi-node replication or Raft consensus yet.
 
+pub mod fault_injection;
 pub mod protocol;
 pub mod server;
 
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -23,6 +24,9 @@ const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
 const FRAME_HEADER_LEN: usize = 1 + 4 + 4; // op + key_len + val_len
 const FRAME_CRC_LEN: usize = 4;
+const STREAM_BUF_CAPACITY: usize = 64 * 1024;
+// Maximum valid legacy v1 hex line: "P\t" + 2*MAX_FIELD + "\t" + 2*MAX_FIELD + "\n"
+const MAX_LEGACY_LINE_BYTES: usize = 4 + (4 * MAX_FIELD);
 
 /// Active on-disk WAL encoding for a `Store`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +35,16 @@ pub enum WalFormat {
     LegacyHexV1,
     /// Binary length-prefixed frames with per-record IEEE CRC32 checksums.
     BinaryV2,
+}
+
+/// Telemetry collected during bounded-memory streaming WAL replay on `Store::open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayStats {
+    pub format: WalFormat,
+    pub records_replayed: u64,
+    pub bytes_replayed: u64,
+    pub truncated_tail_bytes: u64,
+    pub peak_frame_buffer_bytes: usize,
 }
 
 /// Summary returned by `Store::compact`.
@@ -61,14 +75,42 @@ const CRC32_TABLE: [u32; 256] = {
     table
 };
 
+/// Incremental IEEE 802.3 CRC32 hasher for zero-copy streaming frame verification.
+#[derive(Debug, Clone, Copy)]
+pub struct Crc32Hasher {
+    state: u32,
+}
+
+impl Crc32Hasher {
+    pub fn new() -> Self {
+        Self { state: 0xFFFF_FFFF }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        let mut crc = self.state;
+        for &b in bytes {
+            let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC32_TABLE[idx];
+        }
+        self.state = crc;
+    }
+
+    pub fn finalize(self) -> u32 {
+        !self.state
+    }
+}
+
+impl Default for Crc32Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Computes the standard IEEE 802.3 CRC32 checksum over `bytes`.
 pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    !crc
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(bytes);
+    hasher.finalize()
 }
 
 type EntryMap = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -78,6 +120,7 @@ pub struct Store {
     entries: EntryMap,
     wal: File,
     format: WalFormat,
+    replay_stats: ReplayStats,
     // Held for the lifetime of `Store` on a dedicated `<wal>.lock` file so
     // atomic `rename`-based compaction never drops or splits the OS file lock.
     _lock_file: File,
@@ -153,30 +196,48 @@ fn encode_v2_frame(op: u8, key: &[u8], value: &[u8]) -> Vec<u8> {
     buf
 }
 
-fn replay_binary_v2(bytes: &[u8]) -> io::Result<(EntryMap, usize)> {
-    if !bytes.starts_with(WAL_V2_MAGIC) {
-        return Err(invalid("missing binary WAL v2 magic header"));
+/// Reads up to `buf.len()` bytes from `reader`, returning fewer only on EOF.
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
     }
-    let mut entries = BTreeMap::new();
-    let mut offset = WAL_V2_MAGIC.len();
+    Ok(total)
+}
 
-    while offset < bytes.len() {
-        let remaining = bytes.len() - offset;
-        if remaining < FRAME_HEADER_LEN {
+/// Streams BinaryV2 frames from `reader` (positioned immediately after `WAL_V2_MAGIC`)
+/// using a single reusable scratch buffer (`O(max_record_size)` memory).
+fn replay_binary_v2_stream<R: Read>(
+    reader: &mut R,
+    file_len: u64,
+) -> io::Result<(EntryMap, u64, ReplayStats)> {
+    let mut entries = BTreeMap::new();
+    let mut offset = WAL_V2_MAGIC.len() as u64;
+    let mut records_replayed = 0u64;
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    let mut scratch: Vec<u8> = Vec::new();
+    let mut peak_frame_buffer_bytes = FRAME_HEADER_LEN;
+
+    loop {
+        let n_hdr = read_exact_or_eof(reader, &mut header)?;
+        if n_hdr == 0 {
+            break;
+        }
+        if n_hdr < FRAME_HEADER_LEN {
             // Incomplete header at the tail of the WAL: truncate cleanly to `offset`.
             break;
         }
-        let op = bytes[offset];
-        let key_len = u32::from_le_bytes(
-            bytes[offset + 1..offset + 5]
-                .try_into()
-                .expect("4-byte key_len slice"),
-        ) as usize;
-        let val_len = u32::from_le_bytes(
-            bytes[offset + 5..offset + 9]
-                .try_into()
-                .expect("4-byte val_len slice"),
-        ) as usize;
+
+        let op = header[0];
+        let key_len =
+            u32::from_le_bytes(header[1..5].try_into().expect("4-byte key_len slice")) as usize;
+        let val_len =
+            u32::from_le_bytes(header[5..9].try_into().expect("4-byte val_len slice")) as usize;
 
         if op != OP_PUT && op != OP_DELETE {
             return Err(invalid("invalid binary WAL opcode"));
@@ -188,34 +249,43 @@ fn replay_binary_v2(bytes: &[u8]) -> io::Result<(EntryMap, usize)> {
             return Err(invalid("delete WAL record must have zero-length value"));
         }
 
-        let frame_len = FRAME_HEADER_LEN
-            .checked_add(key_len)
-            .and_then(|n| n.checked_add(val_len))
-            .and_then(|n| n.checked_add(FRAME_CRC_LEN))
+        let payload_len = key_len
+            .checked_add(val_len)
+            .ok_or_else(|| invalid("binary WAL payload length overflow"))?;
+        let body_len = payload_len
+            .checked_add(FRAME_CRC_LEN)
             .ok_or_else(|| invalid("binary WAL frame length overflow"))?;
+        let frame_len = FRAME_HEADER_LEN
+            .checked_add(body_len)
+            .ok_or_else(|| invalid("binary WAL total frame length overflow"))?;
 
-        if remaining < frame_len {
+        // Bound scratch allocation to a single frame instead of reading the whole WAL.
+        scratch.resize(body_len, 0);
+        peak_frame_buffer_bytes = peak_frame_buffer_bytes.max(FRAME_HEADER_LEN + scratch.len());
+
+        let n_body = read_exact_or_eof(reader, &mut scratch)?;
+        if n_body < body_len {
             // Torn final frame payload or CRC: truncate cleanly to `offset`.
             break;
         }
 
-        let payload_end = offset + FRAME_HEADER_LEN + key_len + val_len;
         let expected_crc = u32::from_le_bytes(
-            bytes[payload_end..payload_end + FRAME_CRC_LEN]
+            scratch[payload_len..body_len]
                 .try_into()
                 .expect("4-byte crc32 slice"),
         );
-        let actual_crc = crc32(&bytes[offset..payload_end]);
+        let mut hasher = Crc32Hasher::new();
+        hasher.update(&header);
+        hasher.update(&scratch[..payload_len]);
+        let actual_crc = hasher.finalize();
         if actual_crc != expected_crc {
             return Err(invalid("binary WAL record CRC32 checksum mismatch"));
         }
 
-        let key_start = offset + FRAME_HEADER_LEN;
-        let val_start = key_start + key_len;
-        let key = bytes[key_start..val_start].to_vec();
+        let key = scratch[..key_len].to_vec();
         match op {
             OP_PUT => {
-                let value = bytes[val_start..payload_end].to_vec();
+                let value = scratch[key_len..payload_len].to_vec();
                 entries.insert(key, value);
             }
             OP_DELETE => {
@@ -223,17 +293,64 @@ fn replay_binary_v2(bytes: &[u8]) -> io::Result<(EntryMap, usize)> {
             }
             _ => unreachable!(),
         }
-        offset += frame_len;
+
+        offset = offset
+            .checked_add(frame_len as u64)
+            .ok_or_else(|| invalid("binary WAL byte offset overflow"))?;
+        records_replayed += 1;
     }
 
-    Ok((entries, offset))
+    let truncated_tail_bytes = file_len.saturating_sub(offset);
+    let stats = ReplayStats {
+        format: WalFormat::BinaryV2,
+        records_replayed,
+        bytes_replayed: offset,
+        truncated_tail_bytes,
+        peak_frame_buffer_bytes,
+    };
+    Ok((entries, offset, stats))
 }
 
-fn replay_legacy_hex_v1(bytes: &[u8]) -> io::Result<(EntryMap, usize)> {
-    let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+fn is_legacy_v1_prefix(head: &[u8]) -> bool {
+    match head {
+        [] => false,
+        [b'P'] | [b'D'] => true,
+        [b'P', b'\t', ..] | [b'D', b'\t', ..] => true,
+        _ => false,
+    }
+}
+
+/// Streams LegacyHexV1 newline-delimited hex records using bounded per-line reads.
+fn replay_legacy_hex_v1_stream<R: BufRead>(
+    reader: &mut R,
+    file_len: u64,
+) -> io::Result<(EntryMap, u64, ReplayStats)> {
     let mut entries = BTreeMap::new();
-    let records = std::str::from_utf8(&bytes[..complete]).map_err(|_| invalid("non-UTF8 WAL"))?;
-    for line in records.lines() {
+    let mut valid_end = 0u64;
+    let mut records_replayed = 0u64;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut peak_frame_buffer_bytes = 0usize;
+
+    loop {
+        line_buf.clear();
+        let mut limited = reader.by_ref().take((MAX_LEGACY_LINE_BYTES + 1) as u64);
+        let n = limited.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        if line_buf.len() > MAX_LEGACY_LINE_BYTES {
+            return Err(invalid("legacy WAL line exceeds maximum allowed length"));
+        }
+        peak_frame_buffer_bytes = peak_frame_buffer_bytes.max(line_buf.len());
+
+        if !line_buf.ends_with(b"\n") {
+            // Incomplete trailing line without terminating newline: truncate to `valid_end`.
+            break;
+        }
+
+        let trimmed = &line_buf[..line_buf.len() - 1];
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        let line = std::str::from_utf8(trimmed).map_err(|_| invalid("non-UTF8 WAL"))?;
         let parts: Vec<_> = line.split('\t').collect();
         match parts.as_slice() {
             ["P", key, value] => {
@@ -252,8 +369,22 @@ fn replay_legacy_hex_v1(bytes: &[u8]) -> io::Result<(EntryMap, usize)> {
             }
             _ => return Err(invalid("invalid WAL record")),
         }
+
+        valid_end = valid_end
+            .checked_add(n as u64)
+            .ok_or_else(|| invalid("legacy WAL byte offset overflow"))?;
+        records_replayed += 1;
     }
-    Ok((entries, complete))
+
+    let truncated_tail_bytes = file_len.saturating_sub(valid_end);
+    let stats = ReplayStats {
+        format: WalFormat::LegacyHexV1,
+        records_replayed,
+        bytes_replayed: valid_end,
+        truncated_tail_bytes,
+        peak_frame_buffer_bytes,
+    };
+    Ok((entries, valid_end, stats))
 }
 
 impl Store {
@@ -288,30 +419,52 @@ impl Store {
             .truncate(false)
             .open(&path)?;
 
-        let mut bytes = Vec::new();
-        wal.read_to_end(&mut bytes)?;
+        let file_len = wal.metadata()?.len();
 
-        let (entries, format) = if bytes.is_empty() {
+        let (entries, format, replay_stats) = if file_len == 0 {
             wal.write_all(WAL_V2_MAGIC)?;
             wal.sync_all()?;
             if !existed {
                 sync_parent_dir(&path)?;
             }
-            (BTreeMap::new(), WalFormat::BinaryV2)
-        } else if bytes.starts_with(WAL_V2_MAGIC) {
-            let (entries, valid_end) = replay_binary_v2(&bytes)?;
-            if valid_end != bytes.len() {
-                wal.set_len(valid_end as u64)?;
-                wal.sync_data()?;
-            }
-            (entries, WalFormat::BinaryV2)
+            (
+                BTreeMap::new(),
+                WalFormat::BinaryV2,
+                ReplayStats {
+                    format: WalFormat::BinaryV2,
+                    records_replayed: 0,
+                    bytes_replayed: WAL_V2_MAGIC.len() as u64,
+                    truncated_tail_bytes: 0,
+                    peak_frame_buffer_bytes: 0,
+                },
+            )
         } else {
-            let (entries, complete) = replay_legacy_hex_v1(&bytes)?;
-            if complete != bytes.len() {
-                wal.set_len(complete as u64)?;
-                wal.sync_data()?;
+            let mut head = [0u8; 8];
+            let n_head = read_exact_or_eof(&mut wal, &mut head)?;
+            if n_head == WAL_V2_MAGIC.len() && &head == WAL_V2_MAGIC {
+                let mut reader = BufReader::with_capacity(STREAM_BUF_CAPACITY, &wal);
+                let (entries, valid_end, stats) = replay_binary_v2_stream(&mut reader, file_len)?;
+                drop(reader);
+                if valid_end != file_len {
+                    wal.set_len(valid_end)?;
+                    wal.sync_data()?;
+                }
+                (entries, WalFormat::BinaryV2, stats)
+            } else if is_legacy_v1_prefix(&head[..n_head]) {
+                wal.seek(SeekFrom::Start(0))?;
+                let mut reader = BufReader::with_capacity(STREAM_BUF_CAPACITY, &wal);
+                let (entries, valid_end, stats) =
+                    replay_legacy_hex_v1_stream(&mut reader, file_len)?;
+                drop(reader);
+                if valid_end != file_len {
+                    wal.set_len(valid_end)?;
+                    wal.sync_data()?;
+                }
+                (entries, WalFormat::LegacyHexV1, stats)
+            } else {
+                // Fail closed without modifying the file if magic header is corrupted or unrecognized.
+                return Err(invalid("unrecognized or corrupted WAL header"));
             }
-            (entries, WalFormat::LegacyHexV1)
         };
 
         wal.seek(SeekFrom::End(0))?;
@@ -320,6 +473,7 @@ impl Store {
             entries,
             wal,
             format,
+            replay_stats,
             _lock_file: lock_file,
             poisoned: false,
         })
@@ -339,6 +493,11 @@ impl Store {
 
     pub fn format(&self) -> WalFormat {
         self.format
+    }
+
+    /// Returns telemetry from the streaming WAL replay performed when this `Store` was opened.
+    pub fn replay_stats(&self) -> ReplayStats {
+        self.replay_stats
     }
 
     pub fn wal_len(&self) -> io::Result<u64> {
