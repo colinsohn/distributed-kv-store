@@ -1,10 +1,11 @@
-//! Single-node durable key-value storage engine with exclusive OS file locking,
+//! Durable key-value storage engine with exclusive OS file locking,
 //! CRC32-checksummed binary WAL framing, directory fsyncs, atomic snapshot compaction,
-//! and a bounded-concurrency framed binary TCP server (`DKVP` v1).
-//! No multi-node replication or Raft consensus yet.
+//! bounded-concurrency framed binary TCP server (`DKVP` v1), and deterministic Raft
+//! consensus state machine with formal safety invariant verification.
 
 pub mod fault_injection;
 pub mod protocol;
+pub mod raft;
 pub mod server;
 
 use std::{

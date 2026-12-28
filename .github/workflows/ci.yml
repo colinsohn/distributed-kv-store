@@ -33,3 +33,4 @@ jobs:
           cargo run -- bench --ops 50
           cargo run -- net-bench --writes 40 --reads 200 --clients 4
           cargo run -- fault-audit --ops 100
+          cargo run -- raft-sim --seed 20261227

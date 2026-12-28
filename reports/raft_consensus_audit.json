@@ -1,0 +1,70 @@
+{
+  "seed": 20261227,
+  "disk_persistence_verified": true,
+  "disk_bitflip_rejected": true,
+  "total_invariant_checks": 612,
+  "total_invariant_violations": 0,
+  "all_passed": true,
+  "scenarios": [
+    {
+      "name": "initial_election_and_replication",
+      "passed": true,
+      "ticks": 18,
+      "final_term": 1,
+      "committed_index": 26,
+      "converged_keys": 15,
+      "messages_sent": 440,
+      "messages_dropped": 0,
+      "invariant_checks": 18,
+      "invariant_violations": 0
+    },
+    {
+      "name": "leader_crash_and_failover",
+      "passed": true,
+      "ticks": 45,
+      "final_term": 2,
+      "committed_index": 22,
+      "converged_keys": 20,
+      "messages_sent": 371,
+      "messages_dropped": 17,
+      "invariant_checks": 45,
+      "invariant_violations": 0
+    },
+    {
+      "name": "minority_majority_partition_and_heal",
+      "passed": true,
+      "ticks": 38,
+      "final_term": 2,
+      "committed_index": 4,
+      "converged_keys": 1,
+      "messages_sent": 144,
+      "messages_dropped": 29,
+      "invariant_checks": 38,
+      "invariant_violations": 0
+    },
+    {
+      "name": "figure8_stale_term_commit_safety",
+      "passed": true,
+      "ticks": 61,
+      "final_term": 2,
+      "committed_index": 2,
+      "converged_keys": 2,
+      "messages_sent": 143,
+      "messages_dropped": 34,
+      "invariant_checks": 61,
+      "invariant_violations": 0
+    },
+    {
+      "name": "lossy_reordering_network_chaos",
+      "passed": true,
+      "ticks": 450,
+      "final_term": 2,
+      "committed_index": 32,
+      "converged_keys": 30,
+      "messages_sent": 1572,
+      "messages_dropped": 301,
+      "invariant_checks": 450,
+      "invariant_violations": 0
+    }
+  ]
+}

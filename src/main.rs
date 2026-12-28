@@ -1,6 +1,7 @@
 use distributed_kv_store::{
     fault_injection::run_fault_injection_suite,
     protocol::DEFAULT_MAX_FRAME_BYTES,
+    raft::run_raft_consensus_audit,
     server::{KvClient, KvServer, ServerConfig},
     Store,
 };
@@ -481,6 +482,45 @@ fn run() -> io::Result<i32> {
             print!("{json}");
             Ok(0)
         }
+        [cmd, rest @ ..] if cmd == "raft-sim" => {
+            let mut seed = 20261227u64;
+            let mut report: Option<PathBuf> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--seed" if i + 1 < rest.len() => {
+                        seed = rest[i + 1].parse::<u64>().map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "invalid --seed value")
+                        })?;
+                        i += 2;
+                    }
+                    "--report" if i + 1 < rest.len() => {
+                        report = Some(PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    _ => {
+                        eprintln!("Unknown raft-sim flag: {}", rest[i]);
+                        return Ok(2);
+                    }
+                }
+            }
+            let audit = run_raft_consensus_audit(seed)?;
+            let json = audit.to_json();
+            if let Some(path) = report {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(&path, &json)?;
+            }
+            print!("{json}");
+            if audit.all_passed {
+                Ok(0)
+            } else {
+                Ok(1)
+            }
+        }
         [cmd, wal, rest @ ..] if cmd == "serve" => {
             run_serve(PathBuf::from(wal), rest)?;
             Ok(0)
@@ -519,7 +559,7 @@ fn run() -> io::Result<i32> {
         }
         _ => {
             eprintln!(
-                "Usage:\n  distributed-kv-store demo\n  distributed-kv-store bench [--ops N] [--report PATH]\n  distributed-kv-store net-bench [--writes N] [--reads N] [--clients C] [--report PATH]\n  distributed-kv-store fault-audit [--seed N] [--ops N] [--report PATH]\n  distributed-kv-store serve <wal> [--bind 127.0.0.1:7878] [--max-conns N] [--max-frame-bytes N]\n  distributed-kv-store put <wal> <key> <value>\n  distributed-kv-store get <wal> <key>\n  distributed-kv-store delete <wal> <key>\n  distributed-kv-store compact <wal>"
+                "Usage:\n  distributed-kv-store demo\n  distributed-kv-store bench [--ops N] [--report PATH]\n  distributed-kv-store net-bench [--writes N] [--reads N] [--clients C] [--report PATH]\n  distributed-kv-store fault-audit [--seed N] [--ops N] [--report PATH]\n  distributed-kv-store raft-sim [--seed N] [--report PATH]\n  distributed-kv-store serve <wal> [--bind 127.0.0.1:7878] [--max-conns N] [--max-frame-bytes N]\n  distributed-kv-store put <wal> <key> <value>\n  distributed-kv-store get <wal> <key>\n  distributed-kv-store delete <wal> <key>\n  distributed-kv-store compact <wal>"
             );
             Ok(2)
         }

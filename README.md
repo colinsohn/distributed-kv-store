@@ -1,8 +1,8 @@
-# Distributed KV Store — Phase 2 single-node storage engine & framed TCP server
+# Distributed KV Store — Storage Engine, Framed TCP Server & Raft Consensus Core
 
-A dependency-free Rust storage engine, framed binary TCP server (`DKVP` v1), client, and CLI backed by an exclusive OS lockfile, a CRC32-checksummed binary Write-Ahead Log (`DKV2`), parent-directory `fsync`s, atomic snapshot compaction, and an in-memory `BTreeMap`.
+A dependency-free Rust storage engine, framed binary TCP server (`DKVP` v1), deterministic Raft consensus state machine (`src/raft.rs`), client, and CLI backed by an exclusive OS lockfile, a CRC32-checksummed binary Write-Ahead Log (`DKV2`), atomic CRC32 Raft hard-state persistence (`DKVR` v1), parent-directory `fsync`s, atomic snapshot compaction, and an in-memory `BTreeMap`.
 
-> **Current Scope**: Despite the long-term repository name, this repository is **not yet distributed**. Phase 2 delivers a verified single-node durable storage engine and bounded-concurrency framed TCP server (`rustc 1.100.0`). See [`ARCHITECTURE.md`](ARCHITECTURE.md) for invariants and [`ROADMAP.md`](ROADMAP.md) for Phase 3 Raft consensus and replication milestones.
+> **Current Scope**: Phase 3 Month 2 delivers the complete deterministic Raft consensus state machine, on-disk CRC32 Raft persistence, discrete-event partition/crash/reordering simulator, and continuous 5-invariant safety oracle alongside the verified single-node storage engine and framed TCP server (`rustc 1.100.0`). Multi-node TCP Raft RPC transport and `InstallSnapshot` streaming are scheduled for Phase 3 Month 3. See [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`ROADMAP.md`](ROADMAP.md).
 
 ## Run & Verify
 
@@ -14,6 +14,7 @@ cargo run -- demo
 cargo run --release -- bench --ops 500 --report reports/storage_benchmark.json
 cargo run --release -- net-bench --writes 400 --reads 4000 --clients 4 --report reports/network_benchmark.json
 cargo run --release -- fault-audit --seed 20261209 --ops 400 --report reports/fault_injection_report.json
+cargo run --release -- raft-sim --seed 20261227 --report reports/raft_consensus_audit.json
 ```
 
 Interactive CLI and server commands:
@@ -55,7 +56,16 @@ Measured on Apple Silicon (`darwin/arm64`, `rustc 1.100.0 --release`, `128`-byte
 - **Interrupted compaction recovery**: orphan corrupted `<wal>.compact.tmp` ignored cleanly on reopen and re-compacted without data loss.
 - **Bounded-memory streaming replay & randomized oracle (`400` ops, `2` compactions, `3` reopens)**: replayed `622,208 B` (`300` records) in `7.522 ms` using only `2,074 B` peak frame scratch buffer (`300x` smaller than WAL file) with 100% `BTreeMap` oracle parity.
 
+### Deterministic Raft Consensus & Formal Safety Invariant Audit ([`reports/raft_consensus_audit.json`](reports/raft_consensus_audit.json))
+- **612/612 tick-level 5-invariant oracle checks (`0` violations)** across 5 deterministic 5-node cluster scenarios (Election Safety, Leader Append-Only, Log Matching, Leader Completeness, State Machine Safety):
+  - `initial_election_and_replication`: elected leader in term `1`, committed `26` log entries (`15` live KV keys after puts/deletes), converged across all 5 nodes in `18` ticks.
+  - `leader_crash_and_failover`: survived leader crash after 10 keys, elected new leader in term `2`, committed 10 more keys, restarted crashed leader and converged all `20` keys in `45` ticks.
+  - `minority_majority_partition_and_heal`: isolated `[old_leader, follower]` minority prevented uncommitted write from committing while 3-node majority elected term-2 leader; upon heal, stale leader stepped down, rolled back uncommitted entry, and converged cleanly in `38` ticks.
+  - `figure8_stale_term_commit_safety`: verified Raft Figure 8 rule (`append_noop_on_election=false`): new term-2 leader replicated term-1 entry to 4/5 nodes while holding `commit_index = 0` until a term-2 anchor entry replicated (`61` ticks).
+  - `lossy_reordering_network_chaos`: `15%` packet drop, `5%` duplication, `1–4` tick reordering (`1,572` messages sent, `301` dropped) + mid-flight leader crash/restart; converged all `30` KV keys across 5 nodes with `0` safety violations (`450` ticks).
+- **On-disk `FileRaftStorage` (`DKVR` v1)**: verified atomic temp-file + `sync_all` + rename + directory `fsync` round-trip and fail-closed `InvalidData` rejection on every single-bit flip.
+
 ## Known Limitations & Next Milestones
 
-- Single-node only (no TLS/auth, no multi-node replication or Raft consensus yet; loopback-only by default).
-- Next (Phase 3 Month 2): Raft leader election and log replication state machine, formal consensus safety invariants, snapshot streaming, and deterministic network partition simulator.
+- Raft consensus currently runs over the deterministic discrete-event simulator (`ClusterSim`) + real on-disk `FileRaftStorage`; the live TCP `KvServer` remains single-node (no TLS/auth, loopback-only by default).
+- Next (Phase 3 Month 3): Multi-node TCP Raft RPC transport, `InstallSnapshot` log compaction streaming, linearizability history verification, YCSB-style benchmarks, and architecture trade-off report.

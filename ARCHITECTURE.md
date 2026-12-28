@@ -1,15 +1,16 @@
 # Architecture & Recovery Invariants (`distributed-kv-store`)
 
-## 1. Current Scope (Phase 2 Single-Node Storage & Framed TCP Server Complete)
+## 1. Current Scope (Phase 3 Month 2 — Storage Engine, Framed TCP Server & Raft Consensus Core)
 
-This repository implements a **single-node durable key-value storage engine and bounded-concurrency framed TCP server** in dependency-free Rust (`std` only) with:
+This repository implements a **dependency-free Rust (`std` only) durable key-value storage engine, bounded-concurrency framed TCP server (`DKVP` v1), and deterministic Raft consensus state machine** with:
 - Exclusive non-blocking OS advisory file locking (`File::try_lock()` on a dedicated `<wal>.lock` sidecar),
-- CRC32-checksummed binary length-prefixed Write-Ahead Log (`DKV2` format) with backward-compatible legacy hex v1 replay,
+- CRC32-checksummed binary length-prefixed Write-Ahead Log (`DKV2` format) with backward-compatible legacy hex v1 replay and bounded-memory streaming replay,
 - Parent-directory `fsync` durability (`sync_all` on parent directory on initial WAL creation and post-compaction atomic rename),
 - Atomic snapshot compaction (`Store::compact`) and an in-memory `BTreeMap<Vec<u8>, Vec<u8>>` index,
-- Framed binary TCP protocol (`DKVP` v1, `src/protocol.rs`) and bounded-concurrency `KvServer` / `KvClient` (`src/server.rs`) with `RwLock<Store>` concurrent reads, strict `max_connections` admission control, pre-allocation frame size caps, per-connection read/write timeouts, and deterministic graceful shutdown.
+- Framed binary TCP protocol (`DKVP` v1, `src/protocol.rs`) and bounded-concurrency `KvServer` / `KvClient` (`src/server.rs`) with `RwLock<Store>` concurrent reads, strict `max_connections` admission control, pre-allocation frame size caps, per-connection read/write timeouts, and deterministic graceful shutdown,
+- Deterministic Raft consensus state machine (`src/raft.rs`, Ongaro & Ousterhout 2014 Figure 2) with atomic CRC32-checksummed hard-state persistence (`FileRaftStorage`, `DKVR` v1), Section 5.3 fast conflict rollback, Figure 8 stale-term commit protection, discrete-event partition/crash/reordering cluster simulator (`ClusterSim`), and continuous 5-invariant `SafetyOracle`.
 
-> **Truthful Status**: Despite the long-term repository name, this repository is **not yet distributed**. It is a verified single-node networked KV server; multi-node replication and Raft consensus are scheduled in Phase 3.
+> **Truthful Status**: Multi-node consensus is currently verified through the deterministic discrete-event cluster simulator (`ClusterSim`) and real on-disk `FileRaftStorage` durability/bit-flip tests. The TCP `KvServer` remains single-node; multi-node TCP Raft RPC transport and `InstallSnapshot` log compaction streaming are scheduled for Phase 3 Month 3.
 
 ## 2. Binary WAL v2 Format & Storage Invariants
 
@@ -54,9 +55,26 @@ This repository implements a **single-node durable key-value storage engine and 
    - `RwLock<Store>` allows concurrent TCP `GET` and `STATS` requests while serializing durable `PUT`, `DELETE`, and `COMPACT` operations safely through the single-writer WAL.
    - `ServerHandle::shutdown()` signals shutdown, wakes the accept loop, calls `TcpStream::shutdown(Shutdown::Both)` on active sockets to unblock pending reads deterministically, joins the accept thread, and waits for all worker permits to drain so `<wal>.lock` is released cleanly.
 
-## 4. Known Limitations
+## 4. Raft Consensus State Machine & Formal Safety Invariants (`src/raft.rs`)
 
-- **Single-Node Only**: No multi-node replication, leader election, or Raft consensus yet (scheduled in Phase 3).
+1. **Persist-Before-Respond Hard State (`DKVR` v1)**:
+   - `RaftNode` persists `(current_term, voted_for, log)` via `RaftStorage::save` before emitting `RequestVoteReq`, `RequestVoteResp(vote_granted=true)`, or `AppendEntriesResp(success=true)`.
+   - `FileRaftStorage` serializes `HardState` with 8-byte magic `DKVR\x00\x00\x00\x01` and trailing IEEE 802.3 CRC32 to `<path>.tmp`, calls `sync_all()`, atomically renames over `<path>`, and fsyncs the parent directory. Any truncation or single-bit flip fails closed with `ErrorKind::InvalidData`.
+2. **Election & Replication Safety (Figure 2 & Figure 8)**:
+   - Candidates win only with a majority quorum and only receive votes from peers whose logs are no more up-to-date (`(last_log_term, last_log_index)` lexicographic order).
+   - Followers perform conflict-only log truncation during `AppendEntries` so delayed or reordered shorter RPCs never discard valid suffix entries, and return `(conflict_term, conflict_index)` hints for fast leader `next_index` rollback (Section 5.3).
+   - Leaders strictly enforce Raft Figure 8: `commit_index` advances ONLY to a quorum-replicated index whose `entry.term == current_term` (with configurable election `KvCommand::Noop` barrier enabled by default).
+3. **Continuous 5-Invariant `SafetyOracle` (`ClusterSim`)**:
+   - Verified on every simulation tick across partitions, crashes/restarts, drops, duplicates, and reordering:
+     - **Election Safety**: At most one leader elected per term.
+     - **Leader Append-Only**: No leader overwrites or truncates its own log.
+     - **Log Matching**: Matching `(index, term)` across any pair of live nodes guarantees identical log prefixes up through `index`.
+     - **Leader Completeness**: Every committed entry is present in the log of every leader for all subsequent terms.
+     - **State Machine Safety**: No two nodes ever apply different KV commands at the same log index.
+
+## 5. Known Limitations
+
+- **Simulated Cluster Transport**: Raft consensus is verified in deterministic discrete-event simulation (`ClusterSim`) plus real on-disk `FileRaftStorage`, while `KvServer` over TCP remains single-node until Month 3 wires Raft RPCs over `DKVP` TCP transport and adds `InstallSnapshot` streaming.
 - **No TLS or Auth**: Defaults to loopback (`127.0.0.1`) for local/internal development; do not expose directly to untrusted networks without TLS and authentication.
-- **In-Memory Index**: Live keys/values reside in an in-memory `BTreeMap`; WAL replay is now bounded to `O(single_record)` scratch memory regardless of historical WAL length, and `Store::compact()` bounds on-disk WAL size to live state, though live keys still fit in RAM.
+- **In-Memory Index**: Live keys/values reside in an in-memory `BTreeMap`; WAL replay is bounded to `O(single_record)` scratch memory regardless of historical WAL length, and `Store::compact()` bounds on-disk WAL size to live state, though live keys still fit in RAM.
 - **Per-Write `fsync`**: Each `PUT`/`DELETE` flushes individually (`sync_data`); group commit batching is a planned future optimization.
