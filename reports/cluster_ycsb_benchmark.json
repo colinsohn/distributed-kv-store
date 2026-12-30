@@ -1,0 +1,63 @@
+{
+  "benchmark": "distributed-kv-store-3node-tcp-raft-ycsb",
+  "protocol": "DKRR_v1_framed_tcp_raft",
+  "durability": "quorum_fsync_per_hard_state_dkvr_v2",
+  "read_consistency": "raft_section8_read_index_linearizable",
+  "cluster_nodes": 3,
+  "clients": 4,
+  "key_space": 32,
+  "value_bytes": 128,
+  "linearizability": {
+    "verified": true,
+    "ops_checked": 392,
+    "keys_checked": 32,
+    "max_concurrent_component": 4
+  },
+  "tcp_install_snapshot_catchup": {
+    "leader_snapshot_index": 116,
+    "follower_snapshots_installed": 1,
+    "catchup_ms": 446.401,
+    "converged_keys": 40,
+    "passed": true
+  },
+  "workloads": [
+    {
+      "name": "YCSB_A_update_heavy_50R_50W",
+      "read_ratio_pct": 50,
+      "ops": 120,
+      "reads": 54,
+      "writes": 66,
+      "wall_seconds": 0.961645,
+      "ops_per_sec": 124.79,
+      "p50_us": 31152.04,
+      "p95_us": 58376.62,
+      "p99_us": 70225.75
+    },
+    {
+      "name": "YCSB_B_read_mostly_95R_5W",
+      "read_ratio_pct": 95,
+      "ops": 120,
+      "reads": 111,
+      "writes": 9,
+      "wall_seconds": 0.161075,
+      "ops_per_sec": 745.00,
+      "p50_us": 634.29,
+      "p95_us": 17707.04,
+      "p99_us": 29084.83
+    },
+    {
+      "name": "YCSB_C_read_only_100R_ReadIndex",
+      "read_ratio_pct": 100,
+      "ops": 120,
+      "reads": 120,
+      "writes": 0,
+      "wall_seconds": 0.011247,
+      "ops_per_sec": 10669.59,
+      "p50_us": 333.12,
+      "p95_us": 530.58,
+      "p99_us": 656.00
+    }
+  ],
+  "all_passed": true,
+  "scope": "3-node loopback TCP Raft cluster with full DKVR v2 atomic fsync persistence and Section 8 ReadIndex linearizable reads; local loopback latency, not WAN production capacity"
+}

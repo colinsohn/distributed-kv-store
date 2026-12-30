@@ -1,12 +1,8 @@
-//! Deterministic Raft consensus state machine (Ongaro & Ousterhout, 2014 Figure 2),
-//! CRC32-checksummed durable Raft state persistence, replicated KV state machine,
-//! discrete-event partition/crash/reorder cluster simulator, and continuous formal
-//! consensus safety invariant verifier.
-//!
-//! Scope note: This module implements the core Raft consensus algorithm, durable
-//! per-node Raft state persistence (`DKVR` v1), and deterministic multi-node
-//! simulation/verification. Multi-node TCP Raft RPC transport and `InstallSnapshot`
-//! log compaction streaming are scheduled for Phase 3 Month 3.
+//! Deterministic Raft consensus state machine (Ongaro & Ousterhout, 2014 Figure 2 & Section 7/8),
+//! CRC32-checksummed durable Raft hard-state & snapshot persistence (`DKVR` v2 with v1 backward
+//! compatibility), chunked `InstallSnapshot` log compaction streaming, Section 8 `ReadIndex`
+//! linearizable reads, discrete-event partition/crash/reorder cluster simulator, and continuous
+//! formal consensus safety invariant verifier.
 
 use crate::crc32;
 use std::{
@@ -24,13 +20,23 @@ pub type Term = u64;
 /// 1-indexed logical Raft log index (`0` denotes the empty sentinel entry).
 pub type LogIndex = u64;
 
-/// 8-byte magic header for durable CRC32-checksummed Raft hard-state + log files.
-pub const RAFT_STATE_MAGIC: &[u8; 8] = b"DKVR\x00\x00\x00\x01";
+/// Legacy 8-byte magic header for `DKVR` v1 files (without snapshot section).
+pub const RAFT_STATE_MAGIC_V1: &[u8; 8] = b"DKVR\x00\x00\x00\x01";
+/// 8-byte magic header for durable CRC32-checksummed Raft hard-state + snapshot + log files (`DKVR` v2).
+pub const RAFT_STATE_MAGIC_V2: &[u8; 8] = b"DKVR\x00\x00\x00\x02";
+/// Active magic header emitted by `encode_hard_state`.
+pub const RAFT_STATE_MAGIC: &[u8; 8] = RAFT_STATE_MAGIC_V2;
+
+/// Default maximum byte payload per `InstallSnapshot` RPC chunk.
+pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
+/// Maximum total reassembled snapshot size accepted over `InstallSnapshot` (16 MiB).
+pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
 const CMD_NOOP: u8 = 0;
 const CMD_PUT: u8 = 1;
 const CMD_DELETE: u8 = 2;
 const MAX_RAFT_FIELD: usize = crate::MAX_FIELD;
+const SNAPSHOT_MAGIC: &[u8; 4] = b"DKVS";
 
 /// Current role of a Raft node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,11 +68,20 @@ pub struct LogEntry {
     pub command: KvCommand,
 }
 
+/// Compacted KV state machine snapshot at `(last_included_index, last_included_term)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Snapshot {
+    pub last_included_index: LogIndex,
+    pub last_included_term: Term,
+    pub kv: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
 /// Persistent Raft hard state (must survive crashes before responding to RPCs).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HardState {
     pub current_term: Term,
     pub voted_for: Option<NodeId>,
+    pub snapshot: Snapshot,
     pub log: Vec<LogEntry>,
 }
 
@@ -86,7 +101,7 @@ pub struct RequestVoteResp {
     pub vote_granted: bool,
 }
 
-/// `AppendEntries` RPC arguments (Figure 2).
+/// `AppendEntries` RPC arguments (Figure 2 + Section 8 `heartbeat_seq` for `ReadIndex`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppendEntriesReq {
     pub term: Term,
@@ -95,6 +110,7 @@ pub struct AppendEntriesReq {
     pub prev_log_term: Term,
     pub entries: Vec<LogEntry>,
     pub leader_commit: LogIndex,
+    pub heartbeat_seq: u64,
 }
 
 /// `AppendEntries` RPC reply with Section 5.3 fast log conflict rollback hints.
@@ -105,6 +121,28 @@ pub struct AppendEntriesResp {
     pub match_index: LogIndex,
     pub conflict_term: Option<Term>,
     pub conflict_index: LogIndex,
+    pub heartbeat_seq: u64,
+}
+
+/// `InstallSnapshot` RPC arguments (Raft Section 7 chunked snapshot transfer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallSnapshotReq {
+    pub term: Term,
+    pub leader_id: NodeId,
+    pub last_included_index: LogIndex,
+    pub last_included_term: Term,
+    pub offset: u64,
+    pub data: Vec<u8>,
+    pub done: bool,
+}
+
+/// `InstallSnapshot` RPC reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallSnapshotResp {
+    pub term: Term,
+    pub accepted: bool,
+    pub next_offset: u64,
+    pub last_included_index: LogIndex,
 }
 
 /// Raft RPC payload envelope.
@@ -114,6 +152,8 @@ pub enum Rpc {
     RequestVoteResp(RequestVoteResp),
     AppendEntriesReq(AppendEntriesReq),
     AppendEntriesResp(AppendEntriesResp),
+    InstallSnapshotReq(InstallSnapshotReq),
+    InstallSnapshotResp(InstallSnapshotResp),
 }
 
 /// Directed RPC message emitted by a `RaftNode`.
@@ -256,10 +296,92 @@ fn sync_parent_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Encodes `HardState` into a self-verifying `DKVR` v1 binary image with trailing IEEE CRC32.
+/// Encodes a KV snapshot map deterministically with trailing IEEE 802.3 CRC32.
+pub fn encode_snapshot_kv(kv: &BTreeMap<Vec<u8>, Vec<u8>>) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(16 + kv.len() * 32);
+    buf.extend_from_slice(SNAPSHOT_MAGIC);
+    let count = u32::try_from(kv.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot exceeds u32::MAX keys",
+        )
+    })?;
+    buf.extend_from_slice(&count.to_le_bytes());
+    for (k, v) in kv {
+        if k.is_empty() || k.len() > MAX_RAFT_FIELD || v.len() > MAX_RAFT_FIELD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot key/value exceeds bounds",
+            ));
+        }
+        buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        buf.extend_from_slice(k);
+        buf.extend_from_slice(v);
+    }
+    let checksum = crc32(&buf);
+    buf.extend_from_slice(&checksum.to_le_bytes());
+    Ok(buf)
+}
+
+/// Decodes and CRC32-verifies a serialized KV snapshot map.
+pub fn decode_snapshot_kv(raw: &[u8]) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    if raw.len() < 12 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot payload truncated",
+        ));
+    }
+    if &raw[..4] != SNAPSHOT_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid snapshot magic header",
+        ));
+    }
+    let payload_end = raw.len() - 4;
+    let stored_crc = u32::from_le_bytes([
+        raw[payload_end],
+        raw[payload_end + 1],
+        raw[payload_end + 2],
+        raw[payload_end + 3],
+    ]);
+    let computed_crc = crc32(&raw[..payload_end]);
+    if stored_crc != computed_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("snapshot CRC32 mismatch: stored={stored_crc:#x} computed={computed_crc:#x}"),
+        ));
+    }
+    let payload = &raw[..payload_end];
+    let mut cursor = 4usize;
+    let count = read_u32(payload, &mut cursor)? as usize;
+    let mut kv = BTreeMap::new();
+    for _ in 0..count {
+        let key_len = read_u32(payload, &mut cursor)? as usize;
+        let val_len = read_u32(payload, &mut cursor)? as usize;
+        if key_len == 0 || key_len > MAX_RAFT_FIELD || val_len > MAX_RAFT_FIELD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot entry violates field bounds",
+            ));
+        }
+        let key = read_slice(payload, &mut cursor, key_len)?.to_vec();
+        let val = read_slice(payload, &mut cursor, val_len)?.to_vec();
+        kv.insert(key, val);
+    }
+    if cursor != payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing unparsed bytes in snapshot payload",
+        ));
+    }
+    Ok(kv)
+}
+
+/// Encodes `HardState` into a self-verifying `DKVR` v2 binary image with trailing IEEE CRC32.
 pub fn encode_hard_state(state: &HardState) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(64 + state.log.len() * 32);
-    buf.extend_from_slice(RAFT_STATE_MAGIC);
+    let mut buf = Vec::with_capacity(96 + state.log.len() * 32 + state.snapshot.kv.len() * 32);
+    buf.extend_from_slice(RAFT_STATE_MAGIC_V2);
     buf.extend_from_slice(&state.current_term.to_le_bytes());
     match state.voted_for {
         Some(id) => {
@@ -271,11 +393,34 @@ pub fn encode_hard_state(state: &HardState) -> io::Result<Vec<u8>> {
             buf.extend_from_slice(&0u64.to_le_bytes());
         }
     }
+    buf.extend_from_slice(&state.snapshot.last_included_index.to_le_bytes());
+    buf.extend_from_slice(&state.snapshot.last_included_term.to_le_bytes());
+    let snap_count = u32::try_from(state.snapshot.kv.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "raft snapshot exceeds u32::MAX keys",
+        )
+    })?;
+    buf.extend_from_slice(&snap_count.to_le_bytes());
+    for (k, v) in &state.snapshot.kv {
+        if k.is_empty() || k.len() > MAX_RAFT_FIELD || v.len() > MAX_RAFT_FIELD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "raft snapshot key/value exceeds bounds",
+            ));
+        }
+        buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        buf.extend_from_slice(k);
+        buf.extend_from_slice(v);
+    }
+
     let count = u32::try_from(state.log.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "raft log exceeds u32::MAX"))?;
     buf.extend_from_slice(&count.to_le_bytes());
+    let base_index = state.snapshot.last_included_index;
     for (pos, entry) in state.log.iter().enumerate() {
-        let expected_index = (pos as u64) + 1;
+        let expected_index = base_index + (pos as u64) + 1;
         if entry.index != expected_index {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -325,21 +470,24 @@ pub fn encode_hard_state(state: &HardState) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Decodes and validates a `DKVR` v1 binary image, failing closed on any truncation or CRC mismatch.
+/// Decodes and validates a `DKVR` v1 or v2 binary image, failing closed on any truncation or CRC mismatch.
 pub fn decode_hard_state(raw: &[u8]) -> io::Result<HardState> {
-    // 8 magic + 8 term + 1 has_vote + 8 voted_for + 4 entry_count + 4 crc = 33 bytes minimum.
     if raw.len() < 33 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "raft state file truncated",
         ));
     }
-    if &raw[..8] != RAFT_STATE_MAGIC {
+    let is_v2 = if &raw[..8] == RAFT_STATE_MAGIC_V2 {
+        true
+    } else if &raw[..8] == RAFT_STATE_MAGIC_V1 {
+        false
+    } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid raft state magic header",
         ));
-    }
+    };
     let payload_end = raw.len() - 4;
     let stored_crc = u32::from_le_bytes([
         raw[payload_end],
@@ -370,12 +518,41 @@ pub fn decode_hard_state(raw: &[u8]) -> io::Result<HardState> {
             ));
         }
     };
+
+    let snapshot = if is_v2 {
+        let last_included_index = read_u64(payload, &mut cursor)?;
+        let last_included_term = read_u64(payload, &mut cursor)?;
+        let snap_count = read_u32(payload, &mut cursor)? as usize;
+        let mut kv = BTreeMap::new();
+        for _ in 0..snap_count {
+            let key_len = read_u32(payload, &mut cursor)? as usize;
+            let val_len = read_u32(payload, &mut cursor)? as usize;
+            if key_len == 0 || key_len > MAX_RAFT_FIELD || val_len > MAX_RAFT_FIELD {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "raft snapshot entry exceeds MAX_FIELD",
+                ));
+            }
+            let key = read_slice(payload, &mut cursor, key_len)?.to_vec();
+            let val = read_slice(payload, &mut cursor, val_len)?.to_vec();
+            kv.insert(key, val);
+        }
+        Snapshot {
+            last_included_index,
+            last_included_term,
+            kv,
+        }
+    } else {
+        Snapshot::default()
+    };
+
     let count = read_u32(payload, &mut cursor)? as usize;
     let mut log = Vec::with_capacity(count.min(4096));
+    let base_index = snapshot.last_included_index;
     for i in 0..count {
         let term = read_u64(payload, &mut cursor)?;
         let index = read_u64(payload, &mut cursor)?;
-        let expected_index = (i as u64) + 1;
+        let expected_index = base_index + (i as u64) + 1;
         if index != expected_index {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -444,6 +621,7 @@ pub fn decode_hard_state(raw: &[u8]) -> io::Result<HardState> {
     Ok(HardState {
         current_term,
         voted_for,
+        snapshot,
         log,
     })
 }
@@ -528,6 +706,11 @@ pub struct RaftConfig {
     /// in their current term so prior-term committed entries can be safely advanced promptly.
     /// Can be disabled in tests to exercise Figure 8 commit deferral directly.
     pub append_noop_on_election: bool,
+    /// Maximum chunk size in bytes for `InstallSnapshot` streaming transfers.
+    pub snapshot_chunk_bytes: usize,
+    /// Optional automatic log compaction threshold (compact applied entries into a snapshot
+    /// once retained log entries reach this count).
+    pub snapshot_threshold_entries: Option<usize>,
 }
 
 impl Default for RaftConfig {
@@ -538,6 +721,8 @@ impl Default for RaftConfig {
             heartbeat_interval_ticks: 3,
             max_entries_per_append: 64,
             append_noop_on_election: true,
+            snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
+            snapshot_threshold_entries: None,
         }
     }
 }
@@ -548,6 +733,26 @@ pub struct AppliedEntry {
     pub index: LogIndex,
     pub term: Term,
     pub command: KvCommand,
+}
+
+#[derive(Debug, Clone)]
+struct IncomingSnapshot {
+    last_included_index: LogIndex,
+    last_included_term: Term,
+    data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingReadIndex {
+    read_index: LogIndex,
+    acks: BTreeSet<NodeId>,
+}
+
+/// Confirmed Section 8 `ReadIndex` ticket ready for linearizable local state-machine read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmedRead {
+    pub read_seq: u64,
+    pub read_index: LogIndex,
 }
 
 /// Pure tick-driven Raft consensus node coupled with a deterministic KV state machine.
@@ -566,6 +771,8 @@ pub struct RaftNode<S: RaftStorage> {
     leader_id: Option<NodeId>,
     commit_index: LogIndex,
     last_applied: LogIndex,
+    election_noop_index: LogIndex,
+    current_term_committed: bool,
 
     // Election and heartbeat tick timers.
     election_elapsed: u64,
@@ -576,6 +783,16 @@ pub struct RaftNode<S: RaftStorage> {
     // Volatile leader state (reinitialized after every election).
     next_index: BTreeMap<NodeId, LogIndex>,
     match_index: BTreeMap<NodeId, LogIndex>,
+    snapshot_progress: BTreeMap<NodeId, (LogIndex, u64)>,
+
+    // Section 8 ReadIndex linearizable read tracking (leader-only).
+    read_seq: u64,
+    pending_reads: BTreeMap<u64, PendingReadIndex>,
+    confirmed_reads: VecDeque<ConfirmedRead>,
+    aborted_reads: VecDeque<u64>,
+
+    // Follower-side chunked InstallSnapshot assembly buffer.
+    incoming_snapshot: Option<IncomingSnapshot>,
 
     // Outbound RPC queue drained by transport/simulator.
     outbox: VecDeque<OutboundMessage>,
@@ -583,10 +800,13 @@ pub struct RaftNode<S: RaftStorage> {
     // Deterministic replicated KV state machine and apply history.
     kv: BTreeMap<Vec<u8>, Vec<u8>>,
     applied_history: Vec<AppliedEntry>,
+    snapshots_taken: u64,
+    snapshots_installed: u64,
 }
 
 impl<S: RaftStorage> RaftNode<S> {
-    /// Creates or recovers a `RaftNode` by loading persisted `HardState` from `storage`.
+    /// Creates or recovers a `RaftNode` by loading persisted `HardState` (including any snapshot)
+    /// from `storage`.
     pub fn new(
         id: NodeId,
         all_nodes: &[NodeId],
@@ -601,6 +821,8 @@ impl<S: RaftStorage> RaftNode<S> {
             config.election_timeout_min_ticks,
             config.election_timeout_max_ticks,
         );
+        let snap_idx = hard.snapshot.last_included_index;
+        let kv = hard.snapshot.kv.clone();
         Ok(Self {
             id,
             peers,
@@ -610,17 +832,27 @@ impl<S: RaftStorage> RaftNode<S> {
             hard,
             role: Role::Follower,
             leader_id: None,
-            commit_index: 0,
-            last_applied: 0,
+            commit_index: snap_idx,
+            last_applied: snap_idx,
+            election_noop_index: 0,
+            current_term_committed: false,
             election_elapsed: 0,
             election_timeout,
             heartbeat_elapsed: 0,
             votes_received: BTreeSet::new(),
             next_index: BTreeMap::new(),
             match_index: BTreeMap::new(),
+            snapshot_progress: BTreeMap::new(),
+            read_seq: 0,
+            pending_reads: BTreeMap::new(),
+            confirmed_reads: VecDeque::new(),
+            aborted_reads: VecDeque::new(),
+            incoming_snapshot: None,
             outbox: VecDeque::new(),
-            kv: BTreeMap::new(),
+            kv,
             applied_history: Vec::new(),
+            snapshots_taken: 0,
+            snapshots_installed: 0,
         })
     }
 
@@ -652,32 +884,166 @@ impl<S: RaftStorage> RaftNode<S> {
         self.last_applied
     }
 
+    pub fn snapshot_index(&self) -> LogIndex {
+        self.hard.snapshot.last_included_index
+    }
+
+    pub fn snapshot_term(&self) -> Term {
+        self.hard.snapshot.last_included_term
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.hard.snapshot
+    }
+
+    pub fn snapshots_taken(&self) -> u64 {
+        self.snapshots_taken
+    }
+
+    pub fn snapshots_installed(&self) -> u64 {
+        self.snapshots_installed
+    }
+
     pub fn log(&self) -> &[LogEntry] {
         &self.hard.log
     }
 
+    fn log_offset(&self, index: LogIndex) -> Option<usize> {
+        if index <= self.hard.snapshot.last_included_index {
+            return None;
+        }
+        usize::try_from(index - self.hard.snapshot.last_included_index - 1).ok()
+    }
+
     pub fn last_log_index(&self) -> LogIndex {
-        self.hard.log.last().map_or(0, |e| e.index)
+        self.hard
+            .log
+            .last()
+            .map_or(self.hard.snapshot.last_included_index, |e| e.index)
     }
 
     pub fn last_log_term(&self) -> Term {
-        self.hard.log.last().map_or(0, |e| e.term)
+        self.hard
+            .log
+            .last()
+            .map_or(self.hard.snapshot.last_included_term, |e| e.term)
     }
 
     pub fn term_at(&self, index: LogIndex) -> Option<Term> {
         if index == 0 {
             return Some(0);
         }
-        let pos = usize::try_from(index - 1).ok()?;
+        if index == self.hard.snapshot.last_included_index {
+            return Some(self.hard.snapshot.last_included_term);
+        }
+        let pos = self.log_offset(index)?;
         self.hard.log.get(pos).map(|e| e.term)
     }
 
     pub fn entry_at(&self, index: LogIndex) -> Option<&LogEntry> {
-        if index == 0 {
-            return None;
-        }
-        let pos = usize::try_from(index - 1).ok()?;
+        let pos = self.log_offset(index)?;
         self.hard.log.get(pos)
+    }
+
+    /// Compacts all applied log entries through `last_applied` into a durable snapshot
+    /// (`HardState::snapshot`), truncating the compacted log prefix atomically on disk.
+    pub fn compact_snapshot(&mut self) -> io::Result<bool> {
+        if self.last_applied <= self.hard.snapshot.last_included_index {
+            return Ok(false);
+        }
+        let snap_index = self.last_applied;
+        let snap_term = self.term_at(snap_index).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cannot compact snapshot: missing term for last_applied",
+            )
+        })?;
+        let drop_count = usize::try_from(snap_index - self.hard.snapshot.last_included_index)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot index overflow"))?;
+        if drop_count > self.hard.log.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot drop_count exceeds retained log length",
+            ));
+        }
+        self.hard.log.drain(0..drop_count);
+        self.hard.snapshot = Snapshot {
+            last_included_index: snap_index,
+            last_included_term: snap_term,
+            kv: self.kv.clone(),
+        };
+        self.persist()?;
+        self.snapshots_taken += 1;
+        Ok(true)
+    }
+
+    /// Initiates a Raft Section 8 linearizable `ReadIndex` barrier on the current leader.
+    ///
+    /// Returns a monotonic `read_seq` ticket. Once a quorum confirms leadership in the current
+    /// term AND `last_applied >= read_index`, the ticket is emitted via `take_confirmed_reads()`.
+    pub fn request_read_index(&mut self) -> Result<u64, RaftError> {
+        if self.role != Role::Leader {
+            return Err(RaftError::NotLeader {
+                leader_hint: self.leader_id,
+            });
+        }
+        let read_index = if self.current_term_committed {
+            self.commit_index
+        } else if self.election_noop_index > 0 {
+            self.commit_index.max(self.election_noop_index)
+        } else {
+            return Err(RaftError::InvalidCommand(
+                "leader has not yet committed an entry in current term".to_string(),
+            ));
+        };
+        self.read_seq += 1;
+        let seq = self.read_seq;
+        let mut acks = BTreeSet::new();
+        acks.insert(self.id);
+        self.pending_reads
+            .insert(seq, PendingReadIndex { read_index, acks });
+        self.try_resolve_pending_reads();
+        if self.pending_reads.contains_key(&seq) {
+            self.broadcast_append_entries();
+        }
+        Ok(seq)
+    }
+
+    pub fn take_confirmed_reads(&mut self) -> Vec<ConfirmedRead> {
+        self.confirmed_reads.drain(..).collect()
+    }
+
+    pub fn take_aborted_reads(&mut self) -> Vec<u64> {
+        self.aborted_reads.drain(..).collect()
+    }
+
+    fn try_resolve_pending_reads(&mut self) {
+        if self.role != Role::Leader {
+            return;
+        }
+        let quorum = self.quorum();
+        let last_applied = self.last_applied;
+        let ready: Vec<(u64, LogIndex)> = self
+            .pending_reads
+            .iter()
+            .filter(|(_, pr)| pr.acks.len() >= quorum && last_applied >= pr.read_index)
+            .map(|(&seq, pr)| (seq, pr.read_index))
+            .collect();
+        for (seq, read_index) in ready {
+            self.pending_reads.remove(&seq);
+            self.confirmed_reads.push_back(ConfirmedRead {
+                read_seq: seq,
+                read_index,
+            });
+        }
+    }
+
+    fn abort_all_pending_reads(&mut self) {
+        let keys: Vec<u64> = self.pending_reads.keys().copied().collect();
+        self.pending_reads.clear();
+        for seq in keys {
+            self.aborted_reads.push_back(seq);
+        }
     }
 
     pub fn kv_state(&self) -> &BTreeMap<Vec<u8>, Vec<u8>> {
@@ -781,14 +1147,19 @@ impl<S: RaftStorage> RaftNode<S> {
         self.leader_id = Some(self.id);
         self.heartbeat_elapsed = 0;
         self.votes_received.clear();
+        self.snapshot_progress.clear();
+        self.current_term_committed = false;
+        self.election_noop_index = 0;
 
         if self.config.append_noop_on_election {
+            let noop_idx = self.last_log_index() + 1;
             let entry = LogEntry {
                 term: self.hard.current_term,
-                index: self.last_log_index() + 1,
+                index: noop_idx,
                 command: KvCommand::Noop,
             };
             self.hard.log.push(entry);
+            self.election_noop_index = noop_idx;
             self.persist()?;
         }
 
@@ -801,7 +1172,7 @@ impl<S: RaftStorage> RaftNode<S> {
         }
         self.match_index.insert(self.id, self.last_log_index());
 
-        self.maybe_advance_commit_index();
+        self.maybe_advance_commit_index()?;
         self.broadcast_append_entries();
         Ok(())
     }
@@ -814,6 +1185,10 @@ impl<S: RaftStorage> RaftNode<S> {
         self.votes_received.clear();
         self.next_index.clear();
         self.match_index.clear();
+        self.snapshot_progress.clear();
+        self.election_noop_index = 0;
+        self.current_term_committed = false;
+        self.abort_all_pending_reads();
         self.persist()
     }
 
@@ -852,7 +1227,8 @@ impl<S: RaftStorage> RaftNode<S> {
         self.persist()
             .map_err(|e| RaftError::Storage(e.to_string()))?;
         self.match_index.insert(self.id, index);
-        self.maybe_advance_commit_index();
+        self.maybe_advance_commit_index()
+            .map_err(|e| RaftError::Storage(e.to_string()))?;
         self.broadcast_append_entries();
         Ok(index)
     }
@@ -874,10 +1250,17 @@ impl<S: RaftStorage> RaftNode<S> {
             .copied()
             .unwrap_or(self.last_log_index() + 1)
             .max(1);
+        let snap_idx = self.hard.snapshot.last_included_index;
+        if next_idx <= snap_idx {
+            self.send_install_snapshot_to(peer);
+            return;
+        }
+
         let prev_log_index = next_idx - 1;
         let prev_log_term = self.term_at(prev_log_index).unwrap_or(0);
 
-        let start_pos = usize::try_from(prev_log_index).unwrap_or(self.hard.log.len());
+        let start_pos =
+            usize::try_from(prev_log_index.saturating_sub(snap_idx)).unwrap_or(self.hard.log.len());
         let entries = if start_pos < self.hard.log.len() {
             let end_pos = (start_pos + self.config.max_entries_per_append).min(self.hard.log.len());
             self.hard.log[start_pos..end_pos].to_vec()
@@ -895,6 +1278,38 @@ impl<S: RaftStorage> RaftNode<S> {
                 prev_log_term,
                 entries,
                 leader_commit: self.commit_index,
+                heartbeat_seq: self.read_seq,
+            }),
+        });
+    }
+
+    fn send_install_snapshot_to(&mut self, peer: NodeId) {
+        let snap_idx = self.hard.snapshot.last_included_index;
+        let snap_term = self.hard.snapshot.last_included_term;
+        let Ok(encoded) = encode_snapshot_kv(&self.hard.snapshot.kv) else {
+            return;
+        };
+        let offset = match self.snapshot_progress.get(&peer) {
+            Some(&(idx, off)) if idx == snap_idx && (off as usize) <= encoded.len() => off,
+            _ => 0,
+        };
+        let chunk_cap = self.config.snapshot_chunk_bytes.max(1);
+        let start = offset as usize;
+        let end = (start + chunk_cap).min(encoded.len());
+        let done = end == encoded.len();
+        self.snapshot_progress.insert(peer, (snap_idx, offset));
+
+        self.outbox.push_back(OutboundMessage {
+            from: self.id,
+            to: peer,
+            rpc: Rpc::InstallSnapshotReq(InstallSnapshotReq {
+                term: self.hard.current_term,
+                leader_id: self.id,
+                last_included_index: snap_idx,
+                last_included_term: snap_term,
+                offset,
+                data: encoded[start..end].to_vec(),
+                done,
             }),
         });
     }
@@ -906,6 +1321,8 @@ impl<S: RaftStorage> RaftNode<S> {
             Rpc::RequestVoteResp(resp) => self.handle_request_vote_resp(from, resp),
             Rpc::AppendEntriesReq(req) => self.handle_append_entries_req(from, req),
             Rpc::AppendEntriesResp(resp) => self.handle_append_entries_resp(from, resp),
+            Rpc::InstallSnapshotReq(req) => self.handle_install_snapshot_req(from, req),
+            Rpc::InstallSnapshotResp(resp) => self.handle_install_snapshot_resp(from, resp),
         }
     }
 
@@ -976,6 +1393,7 @@ impl<S: RaftStorage> RaftNode<S> {
                     match_index: 0,
                     conflict_term: None,
                     conflict_index: 0,
+                    heartbeat_seq: req.heartbeat_seq,
                 }),
             });
             return Ok(());
@@ -1000,17 +1418,20 @@ impl<S: RaftStorage> RaftNode<S> {
                     match_index: 0,
                     conflict_term: None,
                     conflict_index: self.last_log_index() + 1,
+                    heartbeat_seq: req.heartbeat_seq,
                 }),
             });
             return Ok(());
         }
 
-        if req.prev_log_index > 0 {
+        let snap_idx = self.hard.snapshot.last_included_index;
+        if req.prev_log_index >= snap_idx && req.prev_log_index > 0 {
             let local_prev_term = self.term_at(req.prev_log_index).unwrap_or(0);
             if local_prev_term != req.prev_log_term {
                 // Find the first index in the conflicting term for fast backup (Section 5.3).
-                let mut first_conflict = req.prev_log_index;
-                while first_conflict > 1
+                let min_idx = snap_idx + 1;
+                let mut first_conflict = req.prev_log_index.max(min_idx);
+                while first_conflict > min_idx
                     && self.term_at(first_conflict - 1) == Some(local_prev_term)
                 {
                     first_conflict -= 1;
@@ -1024,31 +1445,48 @@ impl<S: RaftStorage> RaftNode<S> {
                         match_index: 0,
                         conflict_term: Some(local_prev_term),
                         conflict_index: first_conflict,
+                        heartbeat_seq: req.heartbeat_seq,
                     }),
                 });
                 return Ok(());
             }
         }
 
-        // AppendEntries Rules 3 & 4 (Figure 2): truncate ONLY upon an actual term conflict so
-        // delayed/reordered shorter AppendEntries RPCs never discard valid suffix entries.
+        // AppendEntries Rules 3 & 4 (Figure 2), skipping any entries already covered by our
+        // committed snapshot (`<= snap_idx`).
         let mut modified = false;
-        let last_new_index = req
-            .entries
-            .last()
-            .map_or(req.prev_log_index, |entry| entry.index);
-
+        let mut last_new_index = req.prev_log_index.max(snap_idx);
         for entry in req.entries {
-            let expected_pos = usize::try_from(entry.index.saturating_sub(1)).unwrap_or(usize::MAX);
+            if entry.index <= snap_idx {
+                continue;
+            }
+            let expected_pos = usize::try_from(entry.index - snap_idx - 1).unwrap_or(usize::MAX);
             if expected_pos < self.hard.log.len() {
                 if self.hard.log[expected_pos].term != entry.term {
                     self.hard.log.truncate(expected_pos);
-                    self.hard.log.push(entry);
+                    self.hard.log.push(entry.clone());
                     modified = true;
                 }
+                last_new_index = entry.index;
             } else if expected_pos == self.hard.log.len() {
+                last_new_index = entry.index;
                 self.hard.log.push(entry);
                 modified = true;
+            } else {
+                // Gap beyond our log end: reject so leader retries from `last_log_index + 1`.
+                self.outbox.push_back(OutboundMessage {
+                    from: self.id,
+                    to: from,
+                    rpc: Rpc::AppendEntriesResp(AppendEntriesResp {
+                        term: self.hard.current_term,
+                        success: false,
+                        match_index: 0,
+                        conflict_term: None,
+                        conflict_index: self.last_log_index() + 1,
+                        heartbeat_seq: req.heartbeat_seq,
+                    }),
+                });
+                return Ok(());
             }
         }
 
@@ -1057,12 +1495,10 @@ impl<S: RaftStorage> RaftNode<S> {
         }
 
         if req.leader_commit > self.commit_index {
-            // Note: we cap by `last_log_index()` (which is >= last_new_index because prev_log
-            // matched and all entries through last_new_index are now aligned with the leader).
-            let candidate_commit = req.leader_commit.min(self.last_log_index());
+            let candidate_commit = req.leader_commit.min(last_new_index);
             if candidate_commit > self.commit_index {
                 self.commit_index = candidate_commit;
-                self.apply_committed();
+                self.apply_committed()?;
             }
         }
 
@@ -1075,6 +1511,7 @@ impl<S: RaftStorage> RaftNode<S> {
                 match_index: last_new_index,
                 conflict_term: None,
                 conflict_index: 0,
+                heartbeat_seq: req.heartbeat_seq,
             }),
         });
         Ok(())
@@ -1093,13 +1530,24 @@ impl<S: RaftStorage> RaftNode<S> {
             return Ok(());
         }
 
+        // Section 8 ReadIndex: any current-term AppendEntriesResp proves `from` still recognizes
+        // this node as leader for `current_term`.
+        if resp.heartbeat_seq > 0 {
+            for (&seq, pr) in &mut self.pending_reads {
+                if seq <= resp.heartbeat_seq {
+                    pr.acks.insert(from);
+                }
+            }
+            self.try_resolve_pending_reads();
+        }
+
         if resp.success {
             let prev_match = self.match_index.get(&from).copied().unwrap_or(0);
             if resp.match_index > prev_match {
                 self.match_index.insert(from, resp.match_index);
                 self.next_index.insert(from, resp.match_index + 1);
             }
-            self.maybe_advance_commit_index();
+            self.maybe_advance_commit_index()?;
             // If peer still lags behind leader's log, pipeline the next chunk immediately.
             let next_for_peer = self.next_index.get(&from).copied().unwrap_or(1);
             if next_for_peer <= self.last_log_index() {
@@ -1129,15 +1577,234 @@ impl<S: RaftStorage> RaftNode<S> {
         Ok(())
     }
 
+    fn handle_install_snapshot_req(
+        &mut self,
+        from: NodeId,
+        req: InstallSnapshotReq,
+    ) -> io::Result<()> {
+        if req.term > self.hard.current_term {
+            self.step_down(req.term)?;
+        }
+        if req.term < self.hard.current_term {
+            self.outbox.push_back(OutboundMessage {
+                from: self.id,
+                to: from,
+                rpc: Rpc::InstallSnapshotResp(InstallSnapshotResp {
+                    term: self.hard.current_term,
+                    accepted: false,
+                    next_offset: 0,
+                    last_included_index: self.hard.snapshot.last_included_index,
+                }),
+            });
+            return Ok(());
+        }
+
+        if self.role == Role::Candidate {
+            self.role = Role::Follower;
+            self.votes_received.clear();
+        }
+        self.leader_id = Some(req.leader_id);
+        self.reset_election_timer();
+
+        // Already at or beyond this snapshot's index.
+        if req.last_included_index <= self.hard.snapshot.last_included_index
+            || req.last_included_index <= self.commit_index
+        {
+            self.incoming_snapshot = None;
+            let ack_index = self
+                .commit_index
+                .max(self.hard.snapshot.last_included_index);
+            self.outbox.push_back(OutboundMessage {
+                from: self.id,
+                to: from,
+                rpc: Rpc::InstallSnapshotResp(InstallSnapshotResp {
+                    term: self.hard.current_term,
+                    accepted: true,
+                    next_offset: req.offset.saturating_add(req.data.len() as u64),
+                    last_included_index: ack_index,
+                }),
+            });
+            return Ok(());
+        }
+
+        if req.offset == 0 {
+            self.incoming_snapshot = Some(IncomingSnapshot {
+                last_included_index: req.last_included_index,
+                last_included_term: req.last_included_term,
+                data: Vec::new(),
+            });
+        }
+
+        let expected_offset = match &self.incoming_snapshot {
+            Some(buf)
+                if buf.last_included_index == req.last_included_index
+                    && buf.last_included_term == req.last_included_term =>
+            {
+                buf.data.len() as u64
+            }
+            _ => 0,
+        };
+
+        if req.offset != expected_offset {
+            self.outbox.push_back(OutboundMessage {
+                from: self.id,
+                to: from,
+                rpc: Rpc::InstallSnapshotResp(InstallSnapshotResp {
+                    term: self.hard.current_term,
+                    accepted: false,
+                    next_offset: expected_offset,
+                    last_included_index: self.hard.snapshot.last_included_index,
+                }),
+            });
+            return Ok(());
+        }
+
+        let Some(buf) = self.incoming_snapshot.as_mut() else {
+            self.outbox.push_back(OutboundMessage {
+                from: self.id,
+                to: from,
+                rpc: Rpc::InstallSnapshotResp(InstallSnapshotResp {
+                    term: self.hard.current_term,
+                    accepted: false,
+                    next_offset: 0,
+                    last_included_index: self.hard.snapshot.last_included_index,
+                }),
+            });
+            return Ok(());
+        };
+
+        if buf.data.len().saturating_add(req.data.len()) > MAX_SNAPSHOT_BYTES {
+            self.incoming_snapshot = None;
+            self.outbox.push_back(OutboundMessage {
+                from: self.id,
+                to: from,
+                rpc: Rpc::InstallSnapshotResp(InstallSnapshotResp {
+                    term: self.hard.current_term,
+                    accepted: false,
+                    next_offset: 0,
+                    last_included_index: self.hard.snapshot.last_included_index,
+                }),
+            });
+            return Ok(());
+        }
+
+        buf.data.extend_from_slice(&req.data);
+        let next_offset = buf.data.len() as u64;
+        if !req.done {
+            self.outbox.push_back(OutboundMessage {
+                from: self.id,
+                to: from,
+                rpc: Rpc::InstallSnapshotResp(InstallSnapshotResp {
+                    term: self.hard.current_term,
+                    accepted: true,
+                    next_offset,
+                    last_included_index: self.hard.snapshot.last_included_index,
+                }),
+            });
+            return Ok(());
+        }
+
+        let finished = self.incoming_snapshot.take().expect("snapshot buffer");
+        let Ok(new_kv) = decode_snapshot_kv(&finished.data) else {
+            // Corrupted snapshot checksum/payload: fail closed and ask leader to resend from 0.
+            self.outbox.push_back(OutboundMessage {
+                from: self.id,
+                to: from,
+                rpc: Rpc::InstallSnapshotResp(InstallSnapshotResp {
+                    term: self.hard.current_term,
+                    accepted: false,
+                    next_offset: 0,
+                    last_included_index: self.hard.snapshot.last_included_index,
+                }),
+            });
+            return Ok(());
+        };
+
+        // Raft Section 7 Rules 6 & 7: retain matching suffix after last_included_index if present,
+        // otherwise discard the entire existing log.
+        let retained_suffix =
+            if self.term_at(finished.last_included_index) == Some(finished.last_included_term) {
+                self.hard
+                    .log
+                    .iter()
+                    .filter(|e| e.index > finished.last_included_index)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        self.hard.snapshot = Snapshot {
+            last_included_index: finished.last_included_index,
+            last_included_term: finished.last_included_term,
+            kv: new_kv.clone(),
+        };
+        self.hard.log = retained_suffix;
+        self.kv = new_kv;
+        self.commit_index = self.commit_index.max(finished.last_included_index);
+        self.last_applied = finished.last_included_index;
+        self.snapshots_installed += 1;
+        self.persist()?;
+
+        self.outbox.push_back(OutboundMessage {
+            from: self.id,
+            to: from,
+            rpc: Rpc::InstallSnapshotResp(InstallSnapshotResp {
+                term: self.hard.current_term,
+                accepted: true,
+                next_offset,
+                last_included_index: finished.last_included_index,
+            }),
+        });
+        Ok(())
+    }
+
+    fn handle_install_snapshot_resp(
+        &mut self,
+        from: NodeId,
+        resp: InstallSnapshotResp,
+    ) -> io::Result<()> {
+        if resp.term > self.hard.current_term {
+            self.step_down(resp.term)?;
+            return Ok(());
+        }
+        if self.role != Role::Leader || resp.term != self.hard.current_term {
+            return Ok(());
+        }
+
+        let snap_idx = self.hard.snapshot.last_included_index;
+        if resp.accepted && resp.last_included_index >= snap_idx && snap_idx > 0 {
+            self.snapshot_progress.remove(&from);
+            let prev_match = self.match_index.get(&from).copied().unwrap_or(0);
+            if resp.last_included_index > prev_match {
+                self.match_index.insert(from, resp.last_included_index);
+            }
+            let next_after = resp.last_included_index + 1;
+            let cur_next = self.next_index.get(&from).copied().unwrap_or(1);
+            if next_after > cur_next {
+                self.next_index.insert(from, next_after);
+            }
+            self.maybe_advance_commit_index()?;
+            if self.next_index.get(&from).copied().unwrap_or(1) <= self.last_log_index() {
+                self.send_append_entries_to(from);
+            }
+        } else {
+            self.snapshot_progress
+                .insert(from, (snap_idx, resp.next_offset));
+            self.send_install_snapshot_to(from);
+        }
+        Ok(())
+    }
+
     /// Figure 2 / Figure 8 commit advancement: a leader ONLY advances `commit_index` to an index `N`
     /// replicated on a majority of servers whose `log[N].term == current_term`.
-    fn maybe_advance_commit_index(&mut self) {
+    fn maybe_advance_commit_index(&mut self) -> io::Result<()> {
         if self.role != Role::Leader {
-            return;
+            return Ok(());
         }
         let mut matches: Vec<LogIndex> = self.match_index.values().copied().collect();
         if matches.len() < self.quorum() {
-            return;
+            return Ok(());
         }
         matches.sort_unstable_by(|a, b| b.cmp(a));
         let quorum_match = matches[self.quorum() - 1];
@@ -1145,15 +1812,25 @@ impl<S: RaftStorage> RaftNode<S> {
             && self.term_at(quorum_match) == Some(self.hard.current_term)
         {
             self.commit_index = quorum_match;
-            self.apply_committed();
+            self.current_term_committed = true;
+            self.apply_committed()?;
         }
+        self.try_resolve_pending_reads();
+        Ok(())
     }
 
-    fn apply_committed(&mut self) {
+    fn apply_committed(&mut self) -> io::Result<()> {
         while self.last_applied < self.commit_index {
             self.last_applied += 1;
-            let pos = usize::try_from(self.last_applied - 1).expect("index fits usize");
-            let entry = self.hard.log[pos].clone();
+            let entry = self
+                .entry_at(self.last_applied)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("missing log entry at index {}", self.last_applied),
+                    )
+                })?
+                .clone();
             match &entry.command {
                 KvCommand::Noop => {}
                 KvCommand::Put { key, value } => {
@@ -1169,6 +1846,16 @@ impl<S: RaftStorage> RaftNode<S> {
                 command: entry.command,
             });
         }
+        self.try_resolve_pending_reads();
+        if let Some(threshold) = self.config.snapshot_threshold_entries {
+            if threshold > 0
+                && self.hard.log.len() >= threshold
+                && self.last_applied > self.hard.snapshot.last_included_index
+            {
+                self.compact_snapshot()?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1211,17 +1898,22 @@ pub struct InvariantViolation {
     pub detail: String,
 }
 
-/// Continuous formal consensus invariant checker (Raft Figure 3).
+type KvMap = BTreeMap<Vec<u8>, Vec<u8>>;
+type LeaderTermLog = (LogIndex, BTreeMap<LogIndex, Term>);
+
+/// Continuous formal consensus invariant checker (Raft Figure 3, snapshot-aware).
 #[derive(Debug, Clone, Default)]
 pub struct SafetyOracle {
     /// Election Safety: at most one leader per term.
     elected_leaders: BTreeMap<Term, NodeId>,
-    /// Leader Append-Only: observed `(index -> term)` prefix for `(term, leader_id)`.
-    leader_log_prefixes: BTreeMap<(Term, NodeId), Vec<Term>>,
+    /// Leader Append-Only: observed `(index -> term)` history and highest index for `(term, leader_id)`.
+    leader_log_terms: BTreeMap<(Term, NodeId), LeaderTermLog>,
     /// Committed entries observed on any node: `index -> (term, command)`.
     committed_entries: BTreeMap<LogIndex, (Term, KvCommand)>,
     /// State Machine Safety: applied `(term, command)` per log index across all nodes.
     applied_entries: BTreeMap<LogIndex, (Term, KvCommand)>,
+    /// Snapshot agreement: `snapshot_index -> (term, kv)`.
+    snapshots_seen: BTreeMap<LogIndex, (Term, KvMap)>,
     /// Total invariant checks executed across simulation ticks.
     pub checks_performed: u64,
     pub violations: Vec<InvariantViolation>,
@@ -1231,7 +1923,7 @@ impl SafetyOracle {
     pub fn check(&mut self, tick: u64, nodes: &BTreeMap<NodeId, RaftNode<MemoryRaftStorage>>) {
         self.checks_performed += 1;
 
-        // 1. Election Safety & 2. Leader Append-Only
+        // 1. Election Safety & 2. Leader Append-Only (snapshot-aware)
         for (&id, node) in nodes {
             if node.role() == Role::Leader {
                 let term = node.current_term();
@@ -1249,53 +1941,71 @@ impl SafetyOracle {
                     self.elected_leaders.insert(term, id);
                 }
 
-                let cur_terms: Vec<Term> = node.log().iter().map(|e| e.term).collect();
                 let key = (term, id);
-                if let Some(prev_terms) = self.leader_log_prefixes.get(&key) {
-                    if cur_terms.len() < prev_terms.len()
-                        || cur_terms[..prev_terms.len()] != prev_terms[..]
-                    {
-                        self.violations.push(InvariantViolation {
-                            tick,
-                            invariant: "LeaderAppendOnly",
-                            detail: format!(
-                                "leader {id} in term {term} modified or truncated its own log"
-                            ),
-                        });
+                let cur_last = node.last_log_index();
+                let entry = self
+                    .leader_log_terms
+                    .entry(key)
+                    .or_insert_with(|| (0, BTreeMap::new()));
+                if cur_last < entry.0 {
+                    self.violations.push(InvariantViolation {
+                        tick,
+                        invariant: "LeaderAppendOnly",
+                        detail: format!(
+                            "leader {id} in term {term} shrank last_log_index from {} to {cur_last}",
+                            entry.0
+                        ),
+                    });
+                } else {
+                    entry.0 = cur_last;
+                }
+                for log_entry in node.log() {
+                    if let Some(&prev_term) = entry.1.get(&log_entry.index) {
+                        if prev_term != log_entry.term {
+                            self.violations.push(InvariantViolation {
+                                tick,
+                                invariant: "LeaderAppendOnly",
+                                detail: format!(
+                                    "leader {id} in term {term} overwrote index {} (term {prev_term} -> {})",
+                                    log_entry.index, log_entry.term
+                                ),
+                            });
+                        }
+                    } else {
+                        entry.1.insert(log_entry.index, log_entry.term);
                     }
                 }
-                self.leader_log_prefixes.insert(key, cur_terms);
             }
         }
 
-        // 3. Log Matching across every pair of live nodes.
+        // 3. Log Matching across every pair of live nodes (over retained log overlap).
         let live_nodes: Vec<&RaftNode<MemoryRaftStorage>> = nodes.values().collect();
         for i in 0..live_nodes.len() {
             for j in (i + 1)..live_nodes.len() {
                 let a = live_nodes[i];
                 let b = live_nodes[j];
-                let shared_len = a.log().len().min(b.log().len());
-                // Find highest shared index with matching term, then verify entire prefix matches.
-                let mut highest_match: Option<usize> = None;
-                for pos in (0..shared_len).rev() {
-                    if a.log()[pos].term == b.log()[pos].term {
-                        highest_match = Some(pos);
+                let start_idx = a.snapshot_index().max(b.snapshot_index()) + 1;
+                let end_idx = a.last_log_index().min(b.last_log_index());
+                if start_idx > end_idx {
+                    continue;
+                }
+                let mut highest_match: Option<LogIndex> = None;
+                for idx in (start_idx..=end_idx).rev() {
+                    if a.term_at(idx) == b.term_at(idx) {
+                        highest_match = Some(idx);
                         break;
                     }
                 }
                 if let Some(limit) = highest_match {
-                    for pos in 0..=limit {
-                        if a.log()[pos] != b.log()[pos] {
+                    for idx in start_idx..=limit {
+                        if a.entry_at(idx) != b.entry_at(idx) {
                             self.violations.push(InvariantViolation {
                                 tick,
                                 invariant: "LogMatching",
                                 detail: format!(
-                                    "nodes {} and {} match at index {} (term {}) but diverge at index {}",
+                                    "nodes {} and {} match at index {limit} but diverge at index {idx}",
                                     a.id(),
                                     b.id(),
-                                    limit + 1,
-                                    a.log()[limit].term,
-                                    pos + 1
                                 ),
                             });
                             break;
@@ -1307,8 +2017,9 @@ impl SafetyOracle {
 
         // 4. Record committed entries and verify Leader Completeness.
         for node in nodes.values() {
+            let start_idx = node.snapshot_index() + 1;
             let commit_idx = node.commit_index();
-            for idx in 1..=commit_idx {
+            for idx in start_idx..=commit_idx {
                 if let Some(entry) = node.entry_at(idx) {
                     let expected = (entry.term, entry.command.clone());
                     if let Some(existing) = self.committed_entries.get(&idx) {
@@ -1331,8 +2042,25 @@ impl SafetyOracle {
 
         for node in nodes.values() {
             if node.role() == Role::Leader {
+                let snap_idx = node.snapshot_index();
                 for (&idx, (term, cmd)) in &self.committed_entries {
                     if node.current_term() >= *term {
+                        if idx < snap_idx {
+                            continue;
+                        }
+                        if idx == snap_idx {
+                            if node.snapshot_term() != *term {
+                                self.violations.push(InvariantViolation {
+                                    tick,
+                                    invariant: "LeaderCompleteness",
+                                    detail: format!(
+                                        "leader {} snapshot term mismatch at index {idx}",
+                                        node.id()
+                                    ),
+                                });
+                            }
+                            continue;
+                        }
                         match node.entry_at(idx) {
                             Some(e) if e.term == *term && &e.command == cmd => {}
                             _ => {
@@ -1352,7 +2080,8 @@ impl SafetyOracle {
             }
         }
 
-        // 5. State Machine Safety: no two servers apply different commands at the same index.
+        // 5. State Machine Safety: identical applied commands per index AND identical snapshots
+        // at identical snapshot indices.
         for node in nodes.values() {
             for applied in node.applied_history() {
                 let sig = (applied.term, applied.command.clone());
@@ -1370,6 +2099,24 @@ impl SafetyOracle {
                     }
                 } else {
                     self.applied_entries.insert(applied.index, sig);
+                }
+            }
+            if node.snapshot_index() > 0 {
+                let s_idx = node.snapshot_index();
+                let sig = (node.snapshot_term(), node.snapshot().kv.clone());
+                if let Some(existing) = self.snapshots_seen.get(&s_idx) {
+                    if existing != &sig {
+                        self.violations.push(InvariantViolation {
+                            tick,
+                            invariant: "StateMachineSafety",
+                            detail: format!(
+                                "node {} holds divergent snapshot state at index {s_idx}",
+                                node.id()
+                            ),
+                        });
+                    }
+                } else {
+                    self.snapshots_seen.insert(s_idx, sig);
                 }
             }
         }
@@ -2127,7 +2874,67 @@ pub fn run_raft_consensus_audit(seed: u64) -> io::Result<RaftAuditReport> {
         });
     }
 
-    // Scenario 6: Real on-disk FileRaftStorage CRC32 durability & bit-flip rejection check.
+    // Scenario 6: Log compaction & multi-chunk InstallSnapshot catch-up for lagged/crashed follower.
+    {
+        let cfg = RaftConfig {
+            snapshot_chunk_bytes: 128, // Force multi-chunk streaming
+            snapshot_threshold_entries: Some(15),
+            ..RaftConfig::default()
+        };
+        let mut sim = ClusterSim::new(5, cfg, seed.wrapping_add(5))?;
+        let leader = sim
+            .wait_for_leader_in(&[1, 2, 3, 4, 5], 100)?
+            .ok_or_else(|| io::Error::other("scenario 6 failed initial election"))?;
+        let lagged = (1..=5)
+            .find(|&id| id != leader)
+            .ok_or_else(|| io::Error::other("scenario 6 missing follower"))?;
+        sim.crash_node(lagged);
+
+        let mut last_idx = 0;
+        for i in 0..35u32 {
+            last_idx = sim
+                .propose_on(
+                    leader,
+                    KvCommand::Put {
+                        key: format!("snap:{i:02}").into_bytes(),
+                        value: format!("payload-value-{i:04}-padding-bytes").into_bytes(),
+                    },
+                )
+                .map_err(io::Error::other)?;
+            sim.run_ticks(2)?;
+        }
+        let applied_on_leader = sim.wait_for_applied(leader, last_idx, 100)?;
+        let leader_compacted = sim.node(leader).is_some_and(|n| n.snapshot_index() >= 15);
+
+        // Restart the crashed follower with an empty log: leader MUST stream InstallSnapshot chunks.
+        sim.restart_node(lagged)?;
+        let converged = sim.wait_for_convergence(last_idx, 250)?;
+        let installed = sim
+            .node(lagged)
+            .is_some_and(|n| n.snapshots_installed() >= 1);
+        let keys = sim.node(lagged).map_or(0, |n| n.kv_state().len());
+        let final_term = sim.node(leader).map_or(0, |n| n.current_term());
+        let passed = applied_on_leader
+            && leader_compacted
+            && converged
+            && installed
+            && keys == 35
+            && sim.oracle.violations.is_empty();
+        scenarios.push(ScenarioAudit {
+            name: "snapshot_compaction_and_install_snapshot_catchup",
+            passed,
+            ticks: sim.tick_now(),
+            final_term,
+            committed_index: last_idx,
+            converged_keys: keys,
+            messages_sent: sim.messages_sent,
+            messages_dropped: sim.messages_dropped,
+            invariant_checks: sim.oracle.checks_performed,
+            invariant_violations: sim.oracle.violations.len(),
+        });
+    }
+
+    // Scenario 7: Real on-disk FileRaftStorage CRC32 durability & bit-flip rejection check.
     let (disk_persistence_verified, disk_bitflip_rejected) = verify_file_raft_storage(seed)?;
 
     let total_invariant_checks = scenarios.iter().map(|s| s.invariant_checks).sum();
@@ -2154,18 +2961,20 @@ fn verify_file_raft_storage(seed: u64) -> io::Result<(bool, bool)> {
     let state_path = dir.join("node1.raft");
 
     let result = (|| -> io::Result<(bool, bool)> {
+        let mut snap_kv = BTreeMap::new();
+        snap_kv.insert(b"snap:seed".to_vec(), b"compacted-value".to_vec());
         let expected = HardState {
             current_term: 7,
             voted_for: Some(3),
+            snapshot: Snapshot {
+                last_included_index: 5,
+                last_included_term: 3,
+                kv: snap_kv,
+            },
             log: vec![
                 LogEntry {
-                    term: 1,
-                    index: 1,
-                    command: KvCommand::Noop,
-                },
-                LogEntry {
                     term: 4,
-                    index: 2,
+                    index: 6,
                     command: KvCommand::Put {
                         key: b"course:cs118".to_vec(),
                         value: b"raft-consensus".to_vec(),
@@ -2173,7 +2982,7 @@ fn verify_file_raft_storage(seed: u64) -> io::Result<(bool, bool)> {
                 },
                 LogEntry {
                     term: 7,
-                    index: 3,
+                    index: 7,
                     command: KvCommand::Delete {
                         key: b"obsolete".to_vec(),
                     },

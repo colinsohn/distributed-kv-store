@@ -2,7 +2,7 @@
   "seed": 20261227,
   "disk_persistence_verified": true,
   "disk_bitflip_rejected": true,
-  "total_invariant_checks": 612,
+  "total_invariant_checks": 720,
   "total_invariant_violations": 0,
   "all_passed": true,
   "scenarios": [
@@ -64,6 +64,18 @@
       "messages_sent": 1572,
       "messages_dropped": 301,
       "invariant_checks": 450,
+      "invariant_violations": 0
+    },
+    {
+      "name": "snapshot_compaction_and_install_snapshot_catchup",
+      "passed": true,
+      "ticks": 108,
+      "final_term": 1,
+      "committed_index": 36,
+      "converged_keys": 35,
+      "messages_sent": 3379,
+      "messages_dropped": 59,
+      "invariant_checks": 108,
       "invariant_violations": 0
     }
   ]

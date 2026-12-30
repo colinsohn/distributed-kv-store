@@ -1,9 +1,12 @@
 //! Durable key-value storage engine with exclusive OS file locking,
 //! CRC32-checksummed binary WAL framing, directory fsyncs, atomic snapshot compaction,
-//! bounded-concurrency framed binary TCP server (`DKVP` v1), and deterministic Raft
-//! consensus state machine with formal safety invariant verification.
+//! bounded-concurrency framed binary TCP server (`DKVP` v1), deterministic Raft
+//! consensus state machine with `InstallSnapshot` & `ReadIndex`, real multi-node TCP
+//! Raft cluster transport (`DKRR` v1), and exact Wing-Gong linearizability verification.
 
+pub mod cluster;
 pub mod fault_injection;
+pub mod linearizability;
 pub mod protocol;
 pub mod raft;
 pub mod server;

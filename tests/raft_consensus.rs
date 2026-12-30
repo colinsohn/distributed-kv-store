@@ -1,6 +1,7 @@
 use distributed_kv_store::raft::{
     decode_hard_state, encode_hard_state, run_raft_consensus_audit, ClusterSim, FileRaftStorage,
     HardState, KvCommand, LogEntry, NetworkFaultConfig, RaftConfig, RaftError, RaftStorage, Role,
+    Snapshot,
 };
 use std::{env, fs, io, process};
 
@@ -272,6 +273,7 @@ fn file_raft_storage_persists_atomically_and_rejects_bitflips() {
     let state = HardState {
         current_term: 11,
         voted_for: Some(2),
+        snapshot: Snapshot::default(),
         log: vec![
             LogEntry {
                 term: 1,
@@ -319,6 +321,6 @@ fn raft_consensus_audit_passes_all_scenarios_with_zero_violations() {
     assert!(report.disk_persistence_verified);
     assert!(report.disk_bitflip_rejected);
     assert_eq!(report.total_invariant_violations, 0);
-    assert_eq!(report.scenarios.len(), 5);
-    assert!(report.total_invariant_checks >= 500);
+    assert_eq!(report.scenarios.len(), 6);
+    assert!(report.total_invariant_checks >= 600);
 }
